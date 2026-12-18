@@ -27,7 +27,7 @@ import traceback
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance
 
-VERSION = '1.2.0'
+VERSION = '1.3.0'
 # New versions are published here; START.bat checks it every time you launch.
 UPDATE_BASE = 'https://raw.githubusercontent.com/mynamejeff625-png/share/main/card-painter/'
 UPDATE_FILES = ['card_painter.py', 'HOW_TO_USE.txt']
@@ -307,6 +307,110 @@ def refine_corners(gray, corners, gw, gh, rounds=2):
         corners = [list(apply_h(hm, u, v)) for u, v in
                    ((0.5, 0.5), (gw - 0.5, 0.5), (0.5, gh - 0.5), (gw - 0.5, gh - 0.5))]
     return [[float(a), float(b)] for a, b in corners], len(src)
+
+
+def _dilate(m):
+    o = m.copy()
+    o[1:] |= m[:-1]
+    o[:-1] |= m[1:]
+    o[:, 1:] |= m[:, :-1]
+    o[:, :-1] |= m[:, 1:]
+    return o
+
+
+def _erode(m):
+    return ~_dilate(~m)
+
+
+def detect_canvas(shot, gw=96, gh=64):
+    """Find a BLANK canvas on a screenshot with no help: the big block of
+    same-colored tiles around the middle of the screen. Returns the centers
+    of the four corner cells, or raises PaintError."""
+    step = 2
+    a = shot[::step, ::step].astype(np.int16)
+    h, w, _ = a.shape
+    cy, cx = h // 2, w // 2
+    patch = a[max(0, cy - 20):cy + 21, max(0, cx - 20):cx + 21].reshape(-1, 3)
+    ref = np.median(patch, axis=0)
+    mask = np.abs(a - ref).max(2) < 28
+    for _ in range(2):
+        mask = _dilate(mask)
+    for _ in range(2):
+        mask = _erode(mask)
+    if not mask[cy, cx]:
+        raise PaintError('the middle of the screen is not a blank canvas - open a blank card')
+    rows = []
+    for direction in (-1, 1):
+        y = cy if direction == -1 else cy + 1
+        while 0 <= y < h and mask[y, cx]:
+            row = mask[y]
+            left = np.nonzero(~row[:cx])[0]
+            right = np.nonzero(~row[cx:])[0]
+            lx = (left[-1] + 1) if len(left) else 0
+            rx = (cx + right[0] - 1) if len(right) else w - 1
+            rows.append((y, lx, rx))
+            y += direction
+    rows.sort()
+    if len(rows) < 20:
+        raise PaintError('could not find the canvas (too small)')
+    ys = np.array([r[0] for r in rows], float)
+    ls = np.array([r[1] for r in rows], float)
+    rs = np.array([r[2] for r in rows], float)
+    inner = slice(3, len(rows) - 3)
+
+    def edge_fit(vals):
+        yv, xv = ys[inner], vals[inner]
+        keep = np.ones(len(yv), bool)
+        for _ in range(3):
+            k = np.polyfit(yv[keep], xv[keep], 1)
+            res = np.abs(np.polyval(k, yv) - xv)
+            keep = res <= max(2.0, 2.5 * np.median(res[keep]))
+        return k
+
+    kl, kr = edge_fit(ls), edge_fit(rs)
+    y0, y1 = ys.min(), ys.max() + 1
+    outer = [(np.polyval(kl, y0), y0), (np.polyval(kr, y0) + 1, y0),
+             (np.polyval(kl, y1), y1), (np.polyval(kr, y1) + 1, y1)]
+    outer = [(x * step, y * step) for x, y in outer]
+    hm = fit_h([(0, 0), (gw, 0), (0, gh), (gw, gh)], outer)
+    corners = [list(apply_h(hm, u, v)) for u, v in
+               ((0.5, 0.5), (gw - 0.5, 0.5), (0.5, gh - 0.5), (gw - 0.5, gh - 0.5))]
+    gray = shot.astype(float).mean(2)
+    corners, used = refine_corners(gray, corners, gw, gh)
+    if used < 40:
+        raise PaintError('found the canvas but could not line up its tiles (only %d tiles matched)' % used)
+    return corners, used
+
+
+def auto_palette_region(shot, canvas):
+    """Find the scrollable palette column beside the canvas with no help."""
+    outline = canvas.outline()
+    cx0 = min(p[0] for p in outline)
+    cx1 = max(p[0] for p in outline)
+    sh, sw = shot.shape[:2]
+    best = None
+    for area in ([int(cx1) + 8, 0, sw, sh], [0, 0, int(cx0) - 8, sh]):
+        if area[2] - area[0] < 40:
+            continue
+        tiles = find_swatches(shot[area[1]:area[3], area[0]:area[2]], whole_only=False)
+        if len(tiles) < 3:
+            continue
+
+        def similar(t, u):
+            return 0.85 * u['w'] <= t['w'] <= 1.18 * u['w'] and 0.85 * u['h'] <= t['h'] <= 1.18 * u['h']
+        seed = max(tiles, key=lambda t: sum(similar(u, t) for u in tiles))
+        tw, th = seed['w'], seed['h']
+        keep = [t for t in tiles if similar(t, seed) and abs(t['x'] - seed['x']) <= 3.2 * tw]
+        if best is None or len(keep) > len(best[1]):
+            best = (area, keep, tw, th)
+    if best is None or len(best[1]) < 4:
+        raise PaintError('could not find the color palette next to the canvas')
+    area, keep, tw, th = best
+    x0 = min(t['x'] - t['w'] / 2 for t in keep) - 0.35 * tw + area[0]
+    x1 = max(t['x'] + t['w'] / 2 for t in keep) + 0.35 * tw + area[0]
+    y0 = min(t['y'] - t['h'] / 2 for t in keep) - 0.9 * th + area[1]
+    y1 = max(t['y'] + t['h'] / 2 for t in keep) + 0.9 * th + area[1]
+    return [int(max(area[0], x0)), int(max(0, y0)), int(min(area[2], x1)), int(min(sh, y1))], len(keep)
 
 
 def apply_h(hm, x, y):
@@ -711,9 +815,7 @@ class Painter:
             self.io.up()
         self.last_cell = (row, c1)
 
-    def goto_step(self, step):
-        if self.cur_step == step:
-            return
+    def scroll_to_top(self):
         r = self.s['palette_region']
         sx, sy = (r[0] + r[2]) / 2, (r[1] + r[3]) / 2
         self.move(sx - 2, sy)
@@ -722,9 +824,22 @@ class Painter:
         self.wait(0.2)
         self.io.wheel(SCROLL_TOP_NOTCHES)
         self.wait(0.6)
-        if step:
-            self.io.wheel(-step)
-            self.wait(0.8)
+
+    def scroll_down(self, n):
+        if n <= 0:
+            return
+        r = self.s['palette_region']
+        sx, sy = (r[0] + r[2]) / 2, (r[1] + r[3]) / 2
+        self.move(sx, sy)
+        self.wait(0.15)
+        self.io.wheel(-n)
+        self.wait(0.8)
+
+    def goto_step(self, step):
+        if self.cur_step == step:
+            return
+        self.scroll_to_top()
+        self.scroll_down(step)
         self.cur_step = step
         self.park()
         self.wait(0.25)
@@ -761,16 +876,42 @@ class Painter:
             self.io.up()
         self.wait(0.4)
 
+    def read_cell(self, row, col):
+        x, y = self.canvas.cell(col, row)
+        img = grab((x - 4, y - 4, x + 5, y + 5))
+        return np.median(img[3:6, 3:6].reshape(-1, 3), axis=0)
+
+    def learn_paint(self, k, row, col):
+        """Right after the first stroke of a color, read what it really painted."""
+        e = self.s['palette'][k]
+        if e.get('learned'):
+            return True
+        self.park()
+        self.wait(0.35)
+        got = self.read_cell(row, col)
+        blank = self.s.get('blank_rgb', DEFAULT_BLANK)
+        others = [o['paint'] for j, o in enumerate(self.s['palette']) if j != k and o.get('learned')]
+        if rgb_dist(got, blank) < 18 or any(rgb_dist(got, o) < 15 for o in others):
+            return False   # stroke may not have landed; try again on the next stroke
+        e['paint'] = [int(round(v)) for v in got]
+        e['learned'] = True
+        self.log('Color %d paints %s' % (k + 1, e['paint']))
+        return True
+
     def paint_strokes(self, strokes, start=0, progress=None):
         cur = None
         total = len(strokes)
+        pending = None
         for n in range(start, total):
             k, row, c0, c1 = strokes[n]
             if k != cur:
                 self.hud('Painting %d / %d  -  switching to color %d   (F8 = stop)' % (n, total, k + 1))
                 self.select_color(k)
                 cur = k
+                pending = k if not self.s['palette'][k].get('learned') else None
             self.stroke(row, c0, c1)
+            if pending is not None and self.learn_paint(k, row, (c0 + c1) // 2):
+                pending = None
             if progress:
                 progress(n + 1, total)
             if n % 20 == 0:
@@ -781,11 +922,9 @@ class Painter:
         xs, ys = self.canvas.all_centers()
         xi = np.clip(np.round(xs).astype(int), 1, shot.shape[1] - 2)
         yi = np.clip(np.round(ys).astype(int), 1, shot.shape[0] - 2)
-        acc = np.zeros(xi.shape + (3,))
-        for dy in (-1, 0, 1):
-            for dx in (-1, 0, 1):
-                acc += shot[yi + dy, xi + dx]
-        return acc / 9.0
+        stack = [shot[yi + dy, xi + dx] for dy in (-1, 0, 1) for dx in (-1, 0, 1)]
+        # median, not mean: a sample point near a tile edge must not blend in the gap color
+        return np.median(np.stack(stack, 0), axis=0)
 
     def measure_blank(self):
         self.park()
@@ -868,13 +1007,9 @@ class Painter:
         self.cur_step = None
         self.goto_step(0)
         prev = None
-        sx, sy = (region[0] + region[2]) / 2, (region[1] + region[3]) / 2
         for step in range(0, 80):
             if step > 0:
-                self.move(sx, sy)
-                self.wait(0.15)
-                self.io.wheel(-1)
-                self.wait(0.7)
+                self.scroll_down(1)
                 self.park()
                 self.wait(0.25)
                 self.cur_step = step
@@ -1069,13 +1204,14 @@ def _vtuple(v):
         return (0,)
 
 
-def self_update():
+def self_update(files=None):
     """Download a newer version if one is published. Never breaks the current
     copy: the new file must download fully and compile before it replaces it."""
     import urllib.request
     if not load_settings().get('auto_update', True):
         print('Auto-update is off.')
-        return
+        return False
+    files_wanted = files or UPDATE_FILES
     stamp = int(time.time())
 
     def fetch(name):
@@ -1088,20 +1224,21 @@ def self_update():
         latest = fetch('version.txt').decode('utf-8').strip()
     except Exception as e:
         print('Update check skipped (%s).' % e.__class__.__name__)
-        return
+        return False
     if _vtuple(latest) <= _vtuple(VERSION):
         print('Card Painter %s is up to date.' % VERSION)
-        return
+        return False
     print('Updating Card Painter %s -> %s ...' % (VERSION, latest))
     try:
-        files = {name: fetch(name) for name in UPDATE_FILES}
-        code = files['card_painter.py']
-        compile(code, 'card_painter.py', 'exec')
-        if ("VERSION = '%s'" % latest).encode() not in code:
+        files = {name: fetch(name) for name in files_wanted}
+        for name, data in files.items():
+            if name.endswith('.py'):
+                compile(data, name, 'exec')
+        if ("VERSION = '%s'" % latest).encode() not in files['card_painter.py']:
             raise ValueError('version mismatch in downloaded file')
     except Exception as e:
         print('Update failed, keeping the current version (%s).' % e)
-        return
+        return False
     here = os.path.join(APP_DIR, 'card_painter.py')
     try:
         with open(here, 'rb') as f:
@@ -1114,8 +1251,10 @@ def self_update():
                 f.write(data)
             os.replace(tmp, os.path.join(APP_DIR, name))
         print('Updated to %s.' % latest)
+        return True
     except Exception as e:
         print('Update failed while saving (%s).' % e)
+        return False
 
 
 # --------------------------------------------------------------------------

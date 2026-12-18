@@ -1,0 +1,27 @@
+CARD PAINTER MOBILE (Android) - paints a picture onto a Make Cards card
+=====================================================================
+
+ONE-TIME SETUP
+ 1. Install Termux from F-Droid (https://f-droid.org/packages/com.termux/)
+    - not the Play Store version, it is outdated.
+ 2. Open Termux and paste:
+    curl -fsSL https://raw.githubusercontent.com/mynamejeff625-png/share/main/card-painter/setup.sh | bash
+ 3. Settings > About phone > Software information > tap "Build number"
+    7 times (turns on Developer options).
+
+EVERY TIME
+ 1. Be on Wi-Fi. Settings > Developer options > turn ON "Wireless debugging".
+ 2. Put the picture you want in Downloads.
+ 3. In Roblox: open Make Cards, start a BLANK card, choose the brush and
+    the smallest brush size.
+ 4. Open Termux, type:  cardpaint   and follow the questions.
+    The first time it asks you to pair: in Wireless debugging tap
+    "Pair device with pairing code", open Termux in split screen, and type
+    the port and the 6-digit code it shows.
+ 5. Calibration and painting happen by themselves. PUT THE PHONE DOWN.
+    To stop: press VOLUME DOWN or touch the screen. You can resume.
+ 6. Check Downloads/CardPainter/preview.png to see the plan before painting.
+ 7. When it says DONE, press the game's DONE button yourself.
+
+It updates itself every time you run cardpaint.
+Turn Wireless debugging OFF when you are finished.
