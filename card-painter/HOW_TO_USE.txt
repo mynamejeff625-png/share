@@ -1,0 +1,41 @@
+CARD PAINTER - Make Cards (Roblox)
+==================================
+
+START: double-click START.bat (first run installs Pillow + numpy).
+
+Before you begin
+  * Open Make Cards on a BLANK card.
+  * Pick the brush tool and the SMALLEST brush size.
+  * Keep the Roblox window the same size from calibration to painting.
+
+1. IMAGE
+  Open image... -> the preview shows exactly what will be painted.
+  Fill card = crop to the card shape. Fit whole image = adds a border.
+  Contrast / Saturation sliders, Dither (more shades), Clean up (fewer
+  stray pixels). Border cells = blank rim around the picture (default 2).
+
+2. CALIBRATE (one time, redo only if you resize Roblox or change zoom)
+  Canvas corners: hover the CENTER of each corner cell of the canvas
+    (top-left, top-right, bottom-left, bottom-right) and press F6 each time.
+    The program then fine-tunes the grid by itself.
+  Color palette: hover over ANY color tile in the scrollable palette list
+    and press F6. Hands off - it scrolls the list from top to bottom,
+    finds every color, and shows a picture of what it found.
+  Show calibration: pink dots should sit in the middle of every tile.
+
+3. PAINT
+  Paint from start -> Roblox comes to the front, 3-second countdown,
+  then it paints, checks the card, and repaints any missed cells.
+  Resume continues from where it stopped.
+
+STOPPING
+  F8 stops instantly. It also stops if you move the mouse or switch
+  windows. The mouse can only move inside the canvas and the palette,
+  so it can never click DONE or undo. You press DONE yourself.
+
+Settings are saved in card_painter_settings.json next to the program.
+
+UPDATES
+  START.bat checks for a newer version every time you launch it and
+  installs it automatically (your settings are kept, and the previous
+  version is saved as card_painter_backup.py).
