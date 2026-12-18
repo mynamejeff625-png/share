@@ -27,7 +27,7 @@ import traceback
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance
 
-VERSION = '1.3.0'
+VERSION = '1.3.1'
 # New versions are published here; START.bat checks it every time you launch.
 UPDATE_BASE = 'https://raw.githubusercontent.com/mynamejeff625-png/share/main/card-painter/'
 UPDATE_FILES = ['card_painter.py', 'HOW_TO_USE.txt']
@@ -1000,36 +1000,65 @@ class Painter:
         self.s['corners'] = refined
         self.canvas = CanvasMap(refined, gw, gh)
 
+    def stable_grab(self, region, tries=6):
+        """Grab the palette once it has stopped moving (scrolling is animated)."""
+        prev = grab(region).astype(np.int16)
+        for _ in range(tries):
+            self.wait(0.2)
+            cur = grab(region).astype(np.int16)
+            if np.abs(cur - prev).mean() < 1.5:
+                return cur.astype(np.uint8)
+            prev = cur
+        return prev.astype(np.uint8)
+
     def scan_palette(self, region):
+        """Scroll the palette list from top to bottom, one notch at a time, and
+        record where each Make Cards color tile is. Only tiles that match the
+        game's known colors are accepted, so other UI can never sneak in."""
         self.hud('Scanning the palette...   Hands off the mouse.   F8 = cancel')
-        found = []
+        known_sw = np.array([sw for sw, _ in BUILTIN_PALETTE], float)
+        found = {}
         self.scan_views = []
         self.cur_step = None
         self.goto_step(0)
-        prev = None
-        for step in range(0, 80):
-            if step > 0:
+        step = 0
+        img = self.stable_grab(region)
+        self.scan_steps = 1
+        while True:
+            sws = find_swatches(img)
+            new = 0
+            for sw in sws:
+                d = np.sqrt(((known_sw - np.array(sw['rgb'], float)) ** 2).sum(1))
+                k = int(d.argmin())
+                if d[k] > 28 or k in found:
+                    continue
+                found[k] = {'rgb': sw['rgb'], 'paint_hint': sw['paint_hint'], 'step': step,
+                            'x': sw['x'], 'y': sw['y'], 'w': sw['w'], 'h': sw['h'], 'known': k}
+                new += 1
+                self.log('  color %d: rgb%s (scroll %d)' % (len(found), tuple(sw['rgb']), step))
+            if new:
+                self.scan_views.append((img, sws))
+            if len(found) == len(BUILTIN_PALETTE) or step >= 60:
+                break
+            # next notch; if the list does not move, try a few more times
+            # before deciding we reached the bottom
+            moved = False
+            for attempt in range(5):
                 self.scroll_down(1)
                 self.park()
-                self.wait(0.25)
-                self.cur_step = step
-            img = grab(region).astype(np.int16)
-            self.scan_steps = step + 1
-            if prev is not None and np.abs(img - prev).mean() < 1.0:
+                nxt = self.stable_grab(region)
+                if np.abs(nxt.astype(np.int16) - img.astype(np.int16)).mean() >= 1.0:
+                    moved = True
+                    break
+            if not moved:
                 break
-            prev = img
-            sws = find_swatches(img.astype(np.uint8))
-            before = len(found)
-            for sw in sws:
-                if all(rgb_dist(sw['rgb'], f['rgb']) > 14 for f in found):
-                    found.append({'rgb': sw['rgb'], 'paint_hint': sw['paint_hint'], 'step': step,
-                                  'x': sw['x'], 'y': sw['y'], 'w': sw['w'], 'h': sw['h']})
-                    self.log('  color %d: rgb%s (scroll %d)' % (len(found), tuple(sw['rgb']), step))
-            if len(found) > before:
-                self.scan_views.append((img.astype(np.uint8), sws))
+            step += 1
+            self.cur_step = step
+            self.scan_steps = step + 1
+            img = nxt
         if len(found) < 4:
-            raise PaintError('found only %d colors - make sure the area covers the swatches' % len(found))
-        return found
+            raise PaintError('found only %d colors - is the palette list visible next to the canvas?' % len(found))
+        return [found[k] for k in sorted(found, key=lambda k: (found[k]['step'], found[k]['y'], found[k]['x']))]
 
     def locate_palette(self, pt):
         """Find the scrollable palette column around the tile the user pointed at."""
@@ -1088,7 +1117,8 @@ class Painter:
         self.s['palette'] = found
         self.log('Palette calibrated: %d colors (the game has about %d).' % (len(found), len(BUILTIN_PALETTE)))
         if self.scan_steps <= 2:
-            self.log('The palette list did not seem to scroll, so only the visible colors were found.')
+            self.log('The palette list did not scroll, so only the visible colors were found. '
+                     'Click once on the Roblox window title bar, then run "Color palette" again.')
         elif len(found) < len(BUILTIN_PALETTE) - 6:
             self.log('Some colors were missed - check the scan picture (every tile should have a box).')
 
@@ -1122,7 +1152,7 @@ def calibration_image(shot, s):
 
 def finalize_palette(found):
     for e, paint in zip(found, estimate_paint_colors(found)):
-        e['paint'] = paint
+        e['paint'] = BUILTIN_PALETTE[e['known']][1] if 'known' in e else paint
     uniq = []
     for e in found:
         if all(rgb_dist(e['paint'], u['paint']) > 8 for u in uniq):
@@ -1355,7 +1385,7 @@ def main():
             self.hud_win.overrideredirect(True)
             self.hud_win.attributes('-topmost', True)
             self.hud_lbl = tk.Label(self.hud_win, text='', bg='#111', fg='#fff',
-                                    font=('Segoe UI', 12, 'bold'), padx=14, pady=8, wraplength=640)
+                                    font=('Segoe UI', 12, 'bold'), padx=14, pady=8, wraplength=640, width=60)
             self.hud_lbl.pack()
             self.hud_win.withdraw()
 
@@ -1395,13 +1425,15 @@ def main():
                                             fill='#%02x%02x%02x' % tuple(c))
 
         def show_hud(self, text):
+            # Only change the text while it is showing: re-showing the window
+            # could take keyboard focus away from Roblox, and Roblox ignores
+            # the scroll wheel when it is not the focused window.
             self.hud_lbl.configure(text=text)
-            self.hud_win.update_idletasks()
-            sw = self.root.winfo_screenwidth()
-            w = self.hud_win.winfo_reqwidth()
-            self.hud_win.geometry('+%d+%d' % ((sw - w) // 2, 0))
-            self.hud_win.deiconify()
-            self.hud_win.lift()
+            if self.hud_win.state() != 'normal':
+                self.hud_win.update_idletasks()
+                sw = self.root.winfo_screenwidth()
+                self.hud_win.geometry('+%d+%d' % ((sw - 660) // 2, 0))
+                self.hud_win.deiconify()
 
         def poll(self):
             try:
