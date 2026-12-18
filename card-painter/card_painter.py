@@ -27,7 +27,7 @@ import traceback
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance
 
-VERSION = '1.4.0'
+VERSION = '1.4.1'
 # New versions are published here; START.bat checks it every time you launch.
 UPDATE_BASE = 'https://raw.githubusercontent.com/mynamejeff625-png/share/main/card-painter/'
 UPDATE_FILES = ['card_painter.py', 'HOW_TO_USE.txt']
@@ -940,26 +940,30 @@ class Painter:
             self.io.up()
         self.last_cell = (r1, c1)
 
-    def scroll_to_top(self):
+    def hover_palette(self):
+        """Rest the mouse on the palette list before scrolling. Roblox ignores
+        the wheel if it arrives right after the mouse jumps onto the list
+        (measured on a real Make Cards palette: about half the notches were
+        lost), so arrive, pause, nudge, pause."""
         r = self.s['palette_region']
         sx, sy = (r[0] + r[2]) / 2, (r[1] + r[3]) / 2
         self.move(sx - 2, sy)
-        self.wait(0.05)
+        self.wait(0.25)
         self.move(sx, sy)
-        self.wait(0.1)
+        self.wait(0.15)
+
+    def scroll_to_top(self):
+        self.hover_palette()
         self.io.wheel(SCROLL_TOP_NOTCHES)
-        self.wait(0.5)
+        self.wait(0.6)
 
     def scroll_by(self, n):
         """Scroll the palette list n notches (positive = down)."""
         if n == 0:
             return
-        r = self.s['palette_region']
-        sx, sy = (r[0] + r[2]) / 2, (r[1] + r[3]) / 2
-        self.move(sx, sy)
-        self.wait(0.08)
+        self.hover_palette()
         self.io.wheel(-n)
-        self.wait(0.3)
+        self.wait(0.35)
 
     def scroll_down(self, n):
         self.scroll_by(n)
