@@ -27,7 +27,7 @@ import traceback
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance
 
-VERSION = '1.4.1'
+VERSION = '1.4.2'
 # New versions are published here; START.bat checks it every time you launch.
 UPDATE_BASE = 'https://raw.githubusercontent.com/mynamejeff625-png/share/main/card-painter/'
 UPDATE_FILES = ['card_painter.py', 'HOW_TO_USE.txt']
@@ -779,7 +779,8 @@ class WinIO:
         return int(round(pt.x * self.scale)), int(round(pt.y * self.scale))
 
     def key(self, vk):
-        return bool(user32.GetAsyncKeyState(vk) & 0x8000)
+        # 0x8000 = held now, 0x0001 = pressed since the last check (catches quick taps)
+        return bool(user32.GetAsyncKeyState(vk) & 0x8001)
 
     def fg_title(self):
         h = user32.GetForegroundWindow()
@@ -1812,6 +1813,8 @@ def main():
                 try:
                     fn(p)
                     q.put(('log', name + ' finished.'))
+                    if name != 'Painting':
+                        q.put(('status', name + ' finished.'))
                 except Stop as e:
                     q.put(('log', '%s stopped: %s' % (name, e)))
                     q.put(('status', 'Stopped: %s' % e))
