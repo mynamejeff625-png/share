@@ -27,7 +27,7 @@ import traceback
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance
 
-VERSION = '1.4.4'
+VERSION = '1.5.0'
 # New versions are published here; START.bat checks it every time you launch.
 UPDATE_BASE = 'https://raw.githubusercontent.com/mynamejeff625-png/share/main/card-painter/'
 UPDATE_FILES = ['card_painter.py', 'HOW_TO_USE.txt']
@@ -844,7 +844,108 @@ def read_scrollbar(img):
     below = dark_run(range(t1, a.shape[0]))
     above = dark_run(range(t0 - 1, -1, -1))
     lim = max(9, int(0.1 * th))
-    return {'top': above <= lim, 'bottom': below <= lim, 'above': above, 'below': below}
+    return {'top': above <= lim, 'bottom': below <= lim, 'above': above, 'below': below,
+            'track_top': t0 - above, 'track_bottom': t1 + below, 'x': cx}
+
+
+def collect_palette(views, bars=None):
+    """Turn the palette views seen while scrolling (top to bottom) into the
+    list of real color tiles. Every whole tile inside the scrolling list
+    counts - not only colors on the built-in list. Tiles are followed from one
+    view to the next, so the same tile seen at several scroll positions is
+    counted once, and its color is read where it is most fully in view.
+    views: [(step, image)]; bars: scroll-bar readings for those views."""
+    per_view = [(step, find_swatches(img)) for step, img in views]
+    allc = [t for _, ts in per_view for t in ts]
+    if not allc:
+        return []
+    known_sw = np.array([sw for sw, _ in BUILTIN_PALETTE], float)
+    tw = float(np.median([t['w'] for t in allc]))
+    th = float(np.median([t['h'] for t in allc]))
+    tracks = [b for b in (bars or []) if b]
+    bar_x = float(np.median([b['x'] for b in tracks])) if tracks else None
+    # palette columns: x positions shared by several tiles (left of the scroll bar)
+    bins = {}
+    for t in allc:
+        if 0.85 * tw <= t['w'] <= 1.18 * tw and 0.85 * th <= t['h'] <= 1.18 * th:
+            bins.setdefault(int(round(t['x'] / (0.5 * tw))), []).append(t['x'])
+    col_x = sorted(float(np.median(v)) for v in bins.values() if len(v) >= 3)
+    if bar_x is not None:
+        col_x = [c for c in col_x if c < bar_x - 0.3 * tw]
+    if not col_x:
+        return []
+
+    def col_of(t):
+        d = [abs(t['x'] - c) for c in col_x]
+        i = int(np.argmin(d))
+        return i if d[i] <= 0.2 * tw else None
+    views2 = []
+    for step, ts in per_view:
+        keep = [t for t in ts if 0.85 * tw <= t['w'] <= 1.18 * tw and 0.85 * th <= t['h'] <= 1.18 * th
+                and col_of(t) is not None]
+        views2.append((step, keep))
+    # where the list is on screen: tiles that move when the list scrolls
+    # (background patches stay put)
+    offs = [0.0]
+    for (s0, a), (s1, b) in zip(views2, views2[1:]):
+        dys = []
+        for t in b:
+            for u in a:
+                if col_of(t) == col_of(u) and rgb_dist(t['rgb'], u['rgb']) < 12:
+                    dy = u['y'] - t['y']
+                    if 0.25 * th < dy < 3 * th:
+                        dys.append(dy)
+        if dys:
+            hist = np.round(np.array(dys) / 4.0)
+            vals, cnt = np.unique(hist, return_counts=True)
+            best = vals[np.argmax(cnt)] * 4.0
+            near = [d for d in dys if abs(d - best) <= 6]
+            offs.append(float(np.median(near)))
+        else:
+            offs.append(0.0)
+    cum = np.cumsum(offs)
+
+    def static(vi, t):
+        # something that stays put on screen while the list moves is background
+        for vj in (vi - 1, vi + 1):
+            if 0 <= vj < len(views2):
+                moved = abs(cum[max(vi, vj)] - cum[min(vi, vj)]) > 0.25 * th
+                if moved and any(col_of(u) == col_of(t) and rgb_dist(u['rgb'], t['rgb']) < 8
+                                 and abs(u['y'] - t['y']) <= 3 for u in views2[vj][1]):
+                    return True
+        return False
+    groups = []
+    for vi, (step, ts) in enumerate(views2):
+        for t in ts:
+            if static(vi, t):
+                continue
+            Y = t['y'] + cum[vi]
+            c = col_of(t)
+            g = next((g for g in groups if g['col'] == c and abs(g['Y'] - Y) < 0.4 * th), None)
+            if g is None:
+                g = {'col': c, 'Y': Y, 'items': []}
+                groups.append(g)
+            g['items'].append((vi, step, t))
+    # the list area = where moving tiles appear; take each tile where it is
+    # nearest the middle of that area (least likely to be cut off)
+    moving = groups
+    ys = [it[2]['y'] for g in moving for it in g['items']]
+    mid = float(np.median(ys)) if ys else float(np.median([t['y'] for t in allc]))
+    top_lim = min(ys) - 0.1 * th if ys else -1e9
+    bot_lim = max(ys) + 0.1 * th if ys else 1e9
+    out = []
+    for g in sorted(moving, key=lambda g: (g['Y'], g['col'])):
+        items = [it for it in g['items'] if top_lim <= it[2]['y'] <= bot_lim]
+        if not items:
+            continue
+        vi, step, t = min(items, key=lambda it: abs(it[2]['y'] - mid))
+        e = {'rgb': t['rgb'], 'paint_hint': t['paint_hint'], 'step': step,
+             'x': t['x'], 'y': t['y'], 'w': t['w'], 'h': t['h']}
+        d = np.sqrt(((known_sw - np.array(t['rgb'], float)) ** 2).sum(1))
+        if d.min() <= 10:
+            e['known'] = int(d.argmin())
+        out.append(e)
+    return out
 
 
 def find_tile_fast(img, e, palette):
@@ -1248,17 +1349,12 @@ class Painter:
         return prev.astype(np.uint8)
 
     def scan_palette(self, region):
-        """Scroll the palette list from the top ALL the way to the bottom, one
-        notch at a time, and record where every color tile is. Tiles matching
-        the known Make Cards colors are taken directly; any other tile is kept
-        too if it is the same size as the palette tiles, sits in one of the
-        palette columns and lies inside the scrolling list (so background
-        patches and buttons never count as colors)."""
+        """Scroll the palette list from the top ALL the way to the bottom (until
+        the yellow scroll-bar handle reaches the end of its track and the list
+        stops moving), then read every color tile seen on the way."""
         self.hud('Scanning the palette...   Hands off the mouse.   F8 = cancel')
-        known_sw = np.array([sw for sw, _ in BUILTIN_PALETTE], float)
-        found = {}
-        cands = []
         self.scan_views = []
+        views, bars = [], []
         self.cur_step = None
         self.goto_step(0)
         step = 0
@@ -1272,29 +1368,16 @@ class Painter:
         bar_seen = False
         while True:
             sb = read_scrollbar(grab(sb_box))
-            bar_seen = bar_seen or sb is not None
-            sws = find_swatches(img)
-            new = 0
-            for sw in sws:
-                d = np.sqrt(((known_sw - np.array(sw['rgb'], float)) ** 2).sum(1))
-                k = int(d.argmin())
-                if d[k] > 28:
-                    cands.append((step, sw))
-                    continue
-                if k in found:
-                    continue
-                found[k] = {'rgb': sw['rgb'], 'paint_hint': sw['paint_hint'], 'step': step,
-                            'x': sw['x'], 'y': sw['y'], 'w': sw['w'], 'h': sw['h'], 'known': k}
-                new += 1
-                self.log('  color %d: rgb%s (scroll %d)' % (len(found), tuple(sw['rgb']), step))
-            self.scan_views.append((img, sws))
-            if step >= 120:
+            if sb is not None:
+                bar_seen = True
+                sb['x'] += sb_box[0] - region[0]          # into palette-view coordinates
+            views.append((step, img))
+            bars.append(sb)
+            if step >= 150:
                 break
-            # next notch. If the list does not move, try again; while the
-            # scroll bar says we are not at the bottom yet, keep trying longer.
-            moved = False
             at_bottom = sb is not None and sb['bottom']
             tries = 4 if at_bottom else (12 if sb is not None else 5)
+            moved = False
             for attempt in range(tries):
                 self.scroll_down(1)
                 self.park()
@@ -1314,32 +1397,16 @@ class Painter:
             self.cur_step = step
             self.scan_steps = step + 1
             img = nxt
-        if len(found) < 4:
-            raise PaintError('found only %d colors - is the palette list visible next to the canvas?' % len(found))
-        entries = [found[k] for k in found]
-        # extra colors the built-in list doesn't know about
-        tw = float(np.median([e['w'] for e in entries]))
-        th = float(np.median([e['h'] for e in entries]))
-        cols = sorted(set(round(e['x'] / (tw * 0.5)) for e in entries))
-        col_x = [np.median([e['x'] for e in entries if round(e['x'] / (tw * 0.5)) == c]) for c in cols]
-        top = min(e['y'] - e['h'] / 2 for e in entries) - 0.25 * th
-        bot = max(e['y'] + e['h'] / 2 for e in entries) + 0.25 * th
-        extra = []
-        for st, sw in cands:
-            if not (0.85 * tw <= sw['w'] <= 1.18 * tw and 0.85 * th <= sw['h'] <= 1.18 * th):
-                continue
-            if min(abs(sw['x'] - cx) for cx in col_x) > 0.25 * tw:
-                continue
-            if sw['y'] - sw['h'] / 2 < top or sw['y'] + sw['h'] / 2 > bot:
-                continue
-            if any(rgb_dist(sw['rgb'], e['rgb']) <= 14 for e in entries + extra):
-                continue
-            extra.append({'rgb': sw['rgb'], 'paint_hint': sw['paint_hint'], 'step': st,
-                          'x': sw['x'], 'y': sw['y'], 'w': sw['w'], 'h': sw['h']})
-            self.log('  extra color %d: rgb%s (scroll %d)' % (len(entries) + len(extra), tuple(sw['rgb']), st))
-        out = entries + extra
         self.log('Scrolled %d notches to the bottom of the list.' % step)
-        return sorted(out, key=lambda e: (e['step'], e['y'], e['x']))
+        out = collect_palette(views, bars)
+        if len(out) < 4:
+            raise PaintError('found only %d colors - is the palette list visible next to the canvas?' % len(out))
+        for i, e in enumerate(out):
+            self.log('  color %d: rgb%s (scroll %d)' % (i + 1, tuple(e['rgb']), e['step']))
+        # pictures for the check sheet: views where new colors were first taken
+        steps_used = sorted(set(e['step'] for e in out))
+        self.scan_views = [(v, find_swatches(v)) for s, v in views if s in steps_used]
+        return out
 
     def locate_palette(self, pt):
         """Find the scrollable palette column around the tile the user pointed at."""
@@ -1432,13 +1499,16 @@ def calibration_image(shot, s):
 
 
 def finalize_palette(found):
-    for e, paint in zip(found, estimate_paint_colors(found)):
-        e['paint'] = BUILTIN_PALETTE[e['known']][1] if 'known' in e else paint
-    uniq = []
+    """Give each tile its painted color: the measured one for tiles on the
+    built-in list, otherwise a prediction from the tile's shading (refined
+    automatically the first time the color is painted)."""
     for e in found:
-        if all(rgb_dist(e['paint'], u['paint']) > 8 for u in uniq):
-            uniq.append(e)
-    return uniq
+        if 'known' in e:
+            e['paint'] = list(BUILTIN_PALETTE[e['known']][1])
+        else:
+            hint = np.array(e.get('paint_hint', e['rgb']), float)
+            e['paint'] = [int(round(v)) for v in np.clip(np.append(hint, 1.0) @ SWATCH_TO_PAINT, 0, 255)]
+    return found
 
 
 def scan_debug_image(views, found):
