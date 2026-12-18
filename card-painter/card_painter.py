@@ -27,7 +27,7 @@ import traceback
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance
 
-VERSION = '1.4.2'
+VERSION = '1.4.3'
 # New versions are published here; START.bat checks it every time you launch.
 UPDATE_BASE = 'https://raw.githubusercontent.com/mynamejeff625-png/share/main/card-painter/'
 UPDATE_FILES = ['card_painter.py', 'HOW_TO_USE.txt']
@@ -1206,12 +1206,16 @@ class Painter:
         return prev.astype(np.uint8)
 
     def scan_palette(self, region):
-        """Scroll the palette list from top to bottom, one notch at a time, and
-        record where each Make Cards color tile is. Only tiles that match the
-        game's known colors are accepted, so other UI can never sneak in."""
+        """Scroll the palette list from the top ALL the way to the bottom, one
+        notch at a time, and record where every color tile is. Tiles matching
+        the known Make Cards colors are taken directly; any other tile is kept
+        too if it is the same size as the palette tiles, sits in one of the
+        palette columns and lies inside the scrolling list (so background
+        patches and buttons never count as colors)."""
         self.hud('Scanning the palette...   Hands off the mouse.   F8 = cancel')
         known_sw = np.array([sw for sw, _ in BUILTIN_PALETTE], float)
         found = {}
+        cands = []
         self.scan_views = []
         self.cur_step = None
         self.goto_step(0)
@@ -1224,18 +1228,19 @@ class Painter:
             for sw in sws:
                 d = np.sqrt(((known_sw - np.array(sw['rgb'], float)) ** 2).sum(1))
                 k = int(d.argmin())
-                if d[k] > 28 or k in found:
+                if d[k] > 28:
+                    cands.append((step, sw))
+                    continue
+                if k in found:
                     continue
                 found[k] = {'rgb': sw['rgb'], 'paint_hint': sw['paint_hint'], 'step': step,
                             'x': sw['x'], 'y': sw['y'], 'w': sw['w'], 'h': sw['h'], 'known': k}
                 new += 1
                 self.log('  color %d: rgb%s (scroll %d)' % (len(found), tuple(sw['rgb']), step))
-            if new:
-                self.scan_views.append((img, sws))
-            if len(found) == len(BUILTIN_PALETTE) or step >= 60:
+            self.scan_views.append((img, sws))
+            if step >= 80:
                 break
-            # next notch; if the list does not move, try a few more times
-            # before deciding we reached the bottom
+            # next notch; if the list does not move after a few tries, we are at the bottom
             moved = False
             for attempt in range(5):
                 self.scroll_down(1)
@@ -1252,7 +1257,30 @@ class Painter:
             img = nxt
         if len(found) < 4:
             raise PaintError('found only %d colors - is the palette list visible next to the canvas?' % len(found))
-        return [found[k] for k in sorted(found, key=lambda k: (found[k]['step'], found[k]['y'], found[k]['x']))]
+        entries = [found[k] for k in found]
+        # extra colors the built-in list doesn't know about
+        tw = float(np.median([e['w'] for e in entries]))
+        th = float(np.median([e['h'] for e in entries]))
+        cols = sorted(set(round(e['x'] / (tw * 0.5)) for e in entries))
+        col_x = [np.median([e['x'] for e in entries if round(e['x'] / (tw * 0.5)) == c]) for c in cols]
+        top = min(e['y'] - e['h'] / 2 for e in entries) - 0.25 * th
+        bot = max(e['y'] + e['h'] / 2 for e in entries) + 0.25 * th
+        extra = []
+        for st, sw in cands:
+            if not (0.85 * tw <= sw['w'] <= 1.18 * tw and 0.85 * th <= sw['h'] <= 1.18 * th):
+                continue
+            if min(abs(sw['x'] - cx) for cx in col_x) > 0.25 * tw:
+                continue
+            if sw['y'] - sw['h'] / 2 < top or sw['y'] + sw['h'] / 2 > bot:
+                continue
+            if any(rgb_dist(sw['rgb'], e['rgb']) <= 14 for e in entries + extra):
+                continue
+            extra.append({'rgb': sw['rgb'], 'paint_hint': sw['paint_hint'], 'step': st,
+                          'x': sw['x'], 'y': sw['y'], 'w': sw['w'], 'h': sw['h']})
+            self.log('  extra color %d: rgb%s (scroll %d)' % (len(entries) + len(extra), tuple(sw['rgb']), st))
+        out = entries + extra
+        self.log('Scrolled %d notches to the bottom of the list.' % step)
+        return sorted(out, key=lambda e: (e['step'], e['y'], e['x']))
 
     def locate_palette(self, pt):
         """Find the scrollable palette column around the tile the user pointed at."""
@@ -1309,12 +1337,12 @@ class Painter:
         found = self.scan_palette(region)
         found = finalize_palette(found)
         self.s['palette'] = found
-        self.log('Palette calibrated: %d colors (the game has about %d).' % (len(found), len(BUILTIN_PALETTE)))
+        self.log('Palette calibrated: %d colors.' % len(found))
         if self.scan_steps <= 2:
             self.log('The palette list did not scroll, so only the visible colors were found. '
                      'Click once on the Roblox window title bar, then run "Color palette" again.')
-        elif len(found) < len(BUILTIN_PALETTE) - 6:
-            self.log('Some colors were missed - check the scan picture (every tile should have a box).')
+        elif len(found) < 20:
+            self.log('Fewer colors than expected - check the scan picture (every tile should have a box).')
 
 
 def calibration_image(shot, s):
