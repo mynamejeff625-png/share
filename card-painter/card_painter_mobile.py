@@ -143,6 +143,12 @@ class Shell:
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   text=True, bufsize=1)
 
+    def send(self, cmd):
+        """Queue a command without waiting for it (output is ignored)."""
+        with self.lock:
+            self.p.stdin.write(cmd + ' >/dev/null 2>&1\n')
+            self.p.stdin.flush()
+
     def run(self, cmd):
         with self.lock:
             self.p.stdin.write(cmd + '; echo %s\n' % self.MARK)
@@ -212,6 +218,12 @@ class PhoneIO:
         self.stop = None
         self.size = None
 
+    def send(self, cmd):
+        self.sh.send(cmd)
+
+    def sync(self):
+        self.sh.run('true')
+
     def tap(self, x, y):
         self.sh.run('input tap %d %d' % (round(x), round(y)))
 
@@ -241,6 +253,7 @@ class PhonePainter(cp.Painter):
         super().__init__(io, settings, log=log, hud=lambda m: None)
         self.watch = None
         self.since_check = 0
+        self.queued = 0
 
     # ---- safety ------------------------------------------------------------
     def guard(self):
@@ -253,7 +266,7 @@ class PhonePainter(cp.Painter):
                 raise cp.Stop('Roblox is no longer on screen')
 
     def wait(self, t):
-        end = time.time() + t / max(self.speed, 0.1)
+        end = time.time() + t * self.time_scale
         while time.time() < end:
             if self.watch is not None and self.watch.reason:
                 raise cp.Stop(self.watch.reason)
@@ -277,20 +290,25 @@ class PhonePainter(cp.Painter):
         self.watch = None
 
     # ---- touching ----------------------------------------------------------
-    def stroke(self, row, c0, c1):
-        x0, y0 = self.canvas.cell(c0, row)
-        x1, y1 = self.canvas.cell(c1, row)
+    def stroke(self, r0, c0, r1, c1):
+        x0, y0 = self.canvas.cell(c0, r0)
+        x1, y1 = self.canvas.cell(c1, r1)
         self.check_point(x0, y0)
         self.check_point(x1, y1)
         self.guard()
-        if c0 == c1:
-            self.io.tap(x0, y0)
+        n = max(abs(c1 - c0), abs(r1 - r0))
+        if n == 0:
+            self.io.send('input tap %d %d' % (round(x0), round(y0)))
         else:
-            # rows stay straight lines on screen, so one swipe covers the run;
-            # about one cell per frame so the game never skips a cell
-            ms = (abs(c1 - c0) + 1) * 16 / max(self.speed, 0.1) + 60
-            self.io.swipe(x0, y0, x1, y1, ms)
-        self.wait(0.03)
+            # rows and columns stay straight lines on screen, so one swipe covers
+            # the run; about one cell per game frame so no cell is skipped
+            ms = (n + 1) * self.frame * 1000 + 40
+            self.io.send('input swipe %d %d %d %d %d' % (round(x0), round(y0), round(x1), round(y1), int(ms)))
+        self.queued += 1
+        if self.queued >= 6:       # keep only a few strokes in flight so a stop is quick
+            self.io.sync()
+            self.queued = 0
+        self.last_cell = None
 
     def select_color(self, k):
         x, y = self.find_color(k)
@@ -311,19 +329,22 @@ class PhonePainter(cp.Painter):
             self.wait(0.25)
         self.wait(0.8)
 
-    def scroll_down(self, n):
+    def scroll_by(self, n):
+        """n palette steps: positive scrolls down (finger moves up), slowly so it doesn't fling."""
         r = self.s['palette_region']
         x = r[0] + (r[2] - r[0]) * 0.5
         d = float(self.s.get('scroll_px') or 40)
         cy = (r[1] + r[3]) / 2
-        for _ in range(int(n)):
-            self.check_point(x, cy + d / 2)
-            self.check_point(x, cy - d / 2)
+        sgn = 1 if n > 0 else -1
+        for _ in range(abs(int(n))):
+            ya, yb = cy + sgn * d / 2, cy - sgn * d / 2
+            self.check_point(x, ya)
+            self.check_point(x, yb)
             self.guard()
-            self.io.swipe(x, cy + d / 2, x, cy - d / 2, 700)   # slow: no fling
-            self.wait(0.35)
+            self.io.swipe(x, ya, x, yb, 700)
+            self.wait(0.3)
         if n:
-            self.wait(0.4)
+            self.wait(0.3)
 
     # ---- calibration with no touching of the canvas ---------------------------
     def auto_calibrate(self):
@@ -404,10 +425,13 @@ def main():
         return
     serial = connect_flow()
     io = PhoneIO(serial)
-    cp._GRAB_HOOK = lambda bbox: (lambda a: a if not bbox else
-                                  a[int(bbox[1]):int(bbox[3]), int(bbox[0]):int(bbox[2])])(screencap(serial))
+    def phone_grab(bbox):
+        io.sync()      # let queued strokes finish before looking
+        a = screencap(serial)
+        return a if not bbox else a[int(bbox[1]):int(bbox[3]), int(bbox[0]):int(bbox[2])]
+    cp._GRAB_HOOK = phone_grab
     s = cp.load_settings()
-    s.setdefault('speed', 1.0)
+    s.setdefault('speed_mode', 'auto')
     logs = []
 
     def log(m):
@@ -426,8 +450,11 @@ def main():
             opts['contrast'] = float(ask('Contrast 0.5-2.0 [1.15]: ', '1.15'))
             opts['saturation'] = float(ask('Saturation 0.5-2.0 [1.2]: ', '1.2'))
             opts['dither'] = ask('Dither for more shades? y/n [n]: ', 'n').lower().startswith('y')
-            s['speed'] = float(ask('Speed 0.5-2.0 [%.1f]: ' % s['speed'], str(s['speed'])))
-            painter.speed = s['speed']
+            v = ask('Speed: auto, safe or turbo [auto]: ', 'auto').lower()
+            s['speed_mode'] = v if v in cp.SPEED_PRESETS else 'auto'
+            painter.mode = s['speed_mode']
+            painter.frame = cp.SPEED_PRESETS[painter.mode] if painter.mode != 'auto' else \
+                float(s.get('frame_auto', cp.SPEED_PRESETS['auto']))
 
         need_cal = not (s.get('corners') and s.get('palette'))
         if not need_cal:
@@ -455,7 +482,7 @@ with the brush tool and the smallest brush size chosen.''')
 
         design, strokes, preview = build_design(path, s, opts)
         p = save_out(preview, 'preview.png')
-        secs = cp.estimate_seconds(strokes, s['speed'])
+        secs = cp.estimate_seconds(strokes, painter.frame) + len(strokes) * 0.25   # android input overhead
         say('\nPreview saved: %s  (open it in Gallery)' % p)
         say('%d colors, %d strokes, about %d min.' % (len(np.unique(design)), len(strokes), secs // 60 + 1))
         if not ask('Paint it? y/N: ', 'n').lower().startswith('y'):

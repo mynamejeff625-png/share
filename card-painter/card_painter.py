@@ -27,7 +27,7 @@ import traceback
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance
 
-VERSION = '1.3.1'
+VERSION = '1.4.0'
 # New versions are published here; START.bat checks it every time you launch.
 UPDATE_BASE = 'https://raw.githubusercontent.com/mynamejeff625-png/share/main/card-painter/'
 UPDATE_FILES = ['card_painter.py', 'HOW_TO_USE.txt']
@@ -199,42 +199,123 @@ def color_order(idx):
     return [int(k) for k in np.argsort(-counts, kind='stable') if counts[k] > 0]
 
 
-def plan_strokes(idx, offset=0):
-    """Layered strokes: big colors first, and a stroke may run across cells
-    that a later color will paint over. Returns [(color, row, col0, col1)]
-    in full-grid coordinates."""
+def _seg_ids(allowed):
+    """Label each straight run of allowed cells along axis 1 with a unique id (0 = not allowed)."""
+    a = allowed.astype(np.int32)
+    start = a & (1 - np.pad(a, ((0, 0), (1, 0)))[:, :-1])
+    ids = np.cumsum(start, axis=1) * a
+    return np.where(a > 0, ids + np.arange(a.shape[0])[:, None] * (a.shape[1] + 1), 0)
+
+
+def _stroke_count(allowed, is_k):
+    """Strokes needed for one color: one per run of allowed cells holding the color.
+    Returns (count, axis) for the better direction (0 = rows, 1 = columns)."""
+    best = None
+    for axis in (0, 1):
+        al, ik = (allowed, is_k) if axis == 0 else (allowed.T, is_k.T)
+        n = len(np.unique(_seg_ids(al)[ik]))
+        if best is None or n < best[0]:
+            best = (n, axis)
+    return best
+
+
+def _total_strokes(idx, order, masks):
+    rem = np.zeros(idx.shape, bool)
+    for k in order:
+        rem |= masks[k]
+    t = 0
+    for k in order:
+        t += _stroke_count(rem, masks[k])[0]
+        rem &= ~masks[k]
+    return t
+
+
+def _greedy_order(idx, masks):
+    """Paint first the color that saves the most strokes by going early."""
+    left = color_order(idx)
+    rem = np.zeros(idx.shape, bool)
+    for k in left:
+        rem |= masks[k]
+    alone = {k: _stroke_count(masks[k], masks[k])[0] for k in left}
+    order = []
+    while left:
+        k = max(left, key=lambda c: alone[c] - _stroke_count(rem, masks[c])[0])
+        order.append(k)
+        left.remove(k)
+        rem &= ~masks[k]
+    return order
+
+
+def _improve_adjacent(idx, order, masks, t_end):
+    def cost_at(p, seq):
+        allowed = np.zeros(idx.shape, bool)
+        for k in seq[p:]:
+            allowed |= masks[k]
+        return _stroke_count(allowed, masks[seq[p]])[0]
+    costs = [cost_at(p, order) for p in range(len(order))]
+    improved = True
+    while improved and time.time() < t_end:
+        improved = False
+        for i in range(len(order) - 1):
+            trial = order[:i] + [order[i + 1], order[i]] + order[i + 2:]
+            c1, c2 = cost_at(i, trial), cost_at(i + 1, trial)
+            if c1 + c2 < costs[i] + costs[i + 1]:
+                order, costs[i], costs[i + 1] = trial, c1, c2
+                improved = True
+    return order
+
+
+def plan_order(idx, time_budget=1.5):
+    """Order the colors so the total number of strokes is small."""
+    masks = {k: idx == k for k in color_order(idx)}
+    t_end = time.time() + time_budget
+    cands = [_improve_adjacent(idx, color_order(idx), masks, t_end),
+             _improve_adjacent(idx, _greedy_order(idx, masks), masks, t_end)]
+    return min(cands, key=lambda o: _total_strokes(idx, o, masks))
+
+
+def plan_strokes(idx, offset=0, order=None):
+    """Layered strokes: a color may run across cells that a later color paints
+    over, and each color goes in whichever direction (rows or columns) needs
+    fewer strokes. Returns [(color, r0, c0, r1, c1)] in full-grid cells."""
     h, w = idx.shape
-    order = color_order(idx)
-    rank = np.zeros(idx.max() + 1, int)
-    for p, k in enumerate(order):
-        rank[k] = p
-    cell_rank = rank[idx]
+    order = order or plan_order(idx)
+    remaining = np.zeros(idx.shape, bool)
+    for k in order:
+        remaining |= idx == k
     strokes = []
-    for p, k in enumerate(order):
-        for y in range(h):
-            allowed = cell_rank[y] >= p
-            is_k = idx[y] == k
+    for k in order:
+        is_k = idx == k
+        _, axis = _stroke_count(remaining, is_k)
+        al, ik = (remaining, is_k) if axis == 0 else (remaining.T, is_k.T)
+        for line in range(al.shape[0]):
             runs = []
+            row, hit = al[line], ik[line]
             x = 0
-            while x < w:
-                if not allowed[x]:
+            n = row.shape[0]
+            while x < n:
+                if not row[x]:
                     x += 1
                     continue
                 x0 = x
-                while x < w and allowed[x]:
+                while x < n and row[x]:
                     x += 1
-                hits = np.nonzero(is_k[x0:x])[0]
+                hits = np.nonzero(hit[x0:x])[0]
                 if len(hits):
                     runs.append((x0 + int(hits[0]), x0 + int(hits[-1])))
-            if y % 2:
+            if line % 2:
                 runs.reverse()
             for a, b in runs:
-                strokes.append((k, y + offset, a + offset, b + offset))
+                if axis == 0:
+                    strokes.append((k, line + offset, a + offset, line + offset, b + offset))
+                else:
+                    strokes.append((k, a + offset, line + offset, b + offset, line + offset))
+        remaining &= ~is_k
     return strokes
 
 
 def runs_from_cells(cells_by_color, order):
-    """cells_by_color: {k: set((row, col))} -> strokes of consecutive cells."""
+    """cells_by_color: {k: set((row, col))} -> row strokes of consecutive cells."""
     strokes = []
     for k in order:
         cells = sorted(cells_by_color.get(k, ()))
@@ -245,20 +326,30 @@ def runs_from_cells(cells_by_color, order):
             while i + 1 < len(cells) and cells[i + 1] == (r, c1 + 1):
                 i += 1
                 c1 += 1
-            strokes.append((k, r, c0, c1))
+            strokes.append((k, r, c0, r, c1))
             i += 1
     return strokes
 
 
-def estimate_seconds(strokes, speed=1.0):
+def stroke_cells(st):
+    k, r0, c0, r1, c1 = st
+    if r0 == r1:
+        return [(r0, c) for c in range(min(c0, c1), max(c0, c1) + 1)]
+    return [(r, c0) for r in range(min(r0, r1), max(r0, r1) + 1)]
+
+
+SPEED_PRESETS = {'safe': 0.060, 'auto': 0.025, 'turbo': 0.013}
+
+
+def estimate_seconds(strokes, frame=0.025):
     t = 0.0
     last = None
-    for k, _, c0, c1 in strokes:
+    for k, r0, c0, r1, c1 in strokes:
         if k != last:
-            t += 4.0
+            t += 1.2
             last = k
-        t += 0.50 + 0.03 * ((c1 - c0) // 3)
-    return t / max(speed, 0.1)
+        t += frame * (6.5 + max(abs(c1 - c0), abs(r1 - r0)) / 8.0)
+    return t * 1.08
 
 
 # --------------------------------------------------------------------------
@@ -475,7 +566,7 @@ def snap_to_cell(gray, x, y, s):
 # --------------------------------------------------------------------------
 # Palette swatch detection
 # --------------------------------------------------------------------------
-def find_swatches(rgb, step=2, tol=22, whole_only=True):
+def find_swatches(rgb, step=2, tol=22, whole_only=True, strip=False):
     """Find solid (possibly shaded) color tiles in an image of the palette.
     Tiles are separated by outlines/gaps, so we mark strong edges, seal small
     gaps, and keep the square-ish regions in between."""
@@ -527,7 +618,7 @@ def find_swatches(rgb, step=2, tol=22, whole_only=True):
                 continue
             if x0 <= 1 or y0 <= 1 or x1 >= w - 2 or y1 >= h - 2:
                 continue
-            if bw > 0.6 * w or bh > 0.45 * h:
+            if not strip and (bw > 0.6 * w or bh > 0.45 * h):
                 continue
             px = a[ys, xs]
             col = np.median(px, axis=0)
@@ -626,6 +717,10 @@ if IS_WIN:
             pass
 
     user32 = ctypes.windll.user32
+    try:
+        ctypes.windll.winmm.timeBeginPeriod(1)   # precise short sleeps (default is ~16 ms)
+    except Exception:
+        pass
     ULONG_PTR = ctypes.c_size_t
 
     class MOUSEINPUT(ctypes.Structure):
@@ -709,14 +804,40 @@ class WinIO:
 # --------------------------------------------------------------------------
 # The painter
 # --------------------------------------------------------------------------
+def find_tile_fast(img, e, palette):
+    """Find one known color tile in a palette view quickly: only the narrow
+    strip of its own column is examined, tile by tile."""
+    w_img = img.shape[1]
+    x0 = int(max(0, e['x'] - e['w'] * 0.75))
+    x1 = int(min(w_img, e['x'] + e['w'] * 0.75))
+    if x1 - x0 < 8:
+        return None
+    best = None
+    for t in find_swatches(img[:, x0:x1], whole_only=False, strip=True):
+        if not (0.85 * e['w'] <= t['w'] <= 1.2 * e['w'] and 0.85 * e['h'] <= t['h'] <= 1.2 * e['h']):
+            continue
+        d = rgb_dist(t['rgb'], e['rgb'])
+        if d > 24 or any(rgb_dist(t['rgb'], o['rgb']) < d for o in palette if o is not e):
+            continue
+        if best is None or d < best[0]:
+            best = (d, x0 + t['x'], t['y'])
+    return None if best is None else (best[1], best[2])
+
+
 class Painter:
     def __init__(self, io, settings, log, hud):
         self.io, self.s, self.log, self.hud = io, settings, log, hud
-        self.speed = float(settings.get('speed', 1.0))
+        self.mode = settings.get('speed_mode', 'auto')
+        if self.mode == 'auto':
+            self.frame = float(settings.get('frame_auto', SPEED_PRESETS['auto']))
+        else:
+            self.frame = SPEED_PRESETS.get(self.mode, SPEED_PRESETS['auto'])
+        self.time_scale = float(settings.get('_time_scale', 1.0))   # tests only
         self.last_pos = None
         self.cur_step = None
         self.last_cell = None
         self.canvas = None
+        self.clean_batches = 0
         if settings.get('corners'):
             self.canvas = CanvasMap(settings['corners'], settings['grid_w'], settings['grid_h'])
 
@@ -745,14 +866,14 @@ class Painter:
         self.last_pos = (x, y)
 
     def wait(self, t):
-        end = time.time() + t / max(self.speed, 0.1)
+        end = time.perf_counter() + t * self.time_scale
         while True:
             if self.io.key(VK_F8):
                 raise Stop('F8 pressed')
-            left = end - time.time()
+            left = end - time.perf_counter()
             if left <= 0:
                 return
-            time.sleep(min(0.02, left))
+            time.sleep(min(0.01, left))
 
     def wait_key(self, vk):
         while True:
@@ -768,7 +889,7 @@ class Painter:
         self.io.focus_roblox()
         t0 = time.time()
         while not self.io.roblox_active():
-            self.hud('Click on the Roblox window (Alt+Tab) to start.   F8 = cancel')
+            self.hud('Click on the Roblox window title bar to start.   F8 = cancel')
             if self.io.key(VK_F8):
                 raise Stop('cancelled with F8')
             if time.time() - t0 > 90:
@@ -776,7 +897,7 @@ class Painter:
             time.sleep(0.1)
         for n in (3, 2, 1):
             self.hud('Starting in %d...   Hands off the mouse.   F8 = stop' % n)
-            end = time.time() + 1
+            end = time.time() + 1 * self.time_scale
             while time.time() < end:
                 if self.io.key(VK_F8):
                     raise Stop('cancelled with F8')
@@ -789,133 +910,205 @@ class Painter:
         self.move(x, y)
 
     # ---- painting ---------------------------------------------------------
-    def stroke(self, row, c0, c1):
-        cols = list(range(c0, c1 + 1, 3))
-        if cols[-1] != c1:
-            cols.append(c1)
-        pts = [self.canvas.cell(c, row) for c in cols]
+    def stroke(self, r0, c0, r1, c1):
+        """One straight drag. Every pause is one game frame, so this is as fast
+        as Roblox can follow; the frame length tunes itself while painting."""
+        f = self.frame
+        n = max(abs(c1 - c0), abs(r1 - r0))
+        pts = []
+        for t in list(range(0, n, 8)) + [n]:
+            u = t / n if n else 0.0
+            pts.append(self.canvas.cell(c0 + (c1 - c0) * u, r0 + (r1 - r0) * u))
         x0, y0 = pts[0]
         self.move(x0 - 1, y0)
-        self.wait(0.08)
+        self.wait(f)
         self.move(x0, y0)
-        self.wait(0.15)
+        self.wait(f)
         self.guard()
         self.io.down()
         try:
-            self.wait(0.04)
+            self.wait(f)
             for x, y in pts[1:]:
                 self.move(x, y)
-                self.wait(0.03)
+                self.wait(f)
             xe, ye = pts[-1]
             self.move(xe, ye + 1)
-            self.wait(0.04)
+            self.wait(f * 0.5)
             self.move(xe, ye)
-            self.wait(0.07)
+            self.wait(f)
         finally:
             self.io.up()
-        self.last_cell = (row, c1)
+        self.last_cell = (r1, c1)
 
     def scroll_to_top(self):
         r = self.s['palette_region']
         sx, sy = (r[0] + r[2]) / 2, (r[1] + r[3]) / 2
         self.move(sx - 2, sy)
-        self.wait(0.1)
+        self.wait(0.05)
         self.move(sx, sy)
-        self.wait(0.2)
+        self.wait(0.1)
         self.io.wheel(SCROLL_TOP_NOTCHES)
-        self.wait(0.6)
+        self.wait(0.5)
 
-    def scroll_down(self, n):
-        if n <= 0:
+    def scroll_by(self, n):
+        """Scroll the palette list n notches (positive = down)."""
+        if n == 0:
             return
         r = self.s['palette_region']
         sx, sy = (r[0] + r[2]) / 2, (r[1] + r[3]) / 2
         self.move(sx, sy)
-        self.wait(0.15)
+        self.wait(0.08)
         self.io.wheel(-n)
-        self.wait(0.8)
+        self.wait(0.3)
+
+    def scroll_down(self, n):
+        self.scroll_by(n)
 
     def goto_step(self, step):
+        """Move the palette list to a scroll position. Goes straight there from
+        where it is now instead of rewinding to the top every time."""
         if self.cur_step == step:
             return
-        self.scroll_to_top()
-        self.scroll_down(step)
+        if self.cur_step is None:
+            self.scroll_to_top()
+            self.cur_step = 0
+        self.scroll_by(step - self.cur_step)
         self.cur_step = step
         self.park()
-        self.wait(0.25)
+
+    def quick_grab(self, region):
+        """Palette view once it has stopped moving (scrolling is animated)."""
+        prev = grab(region)
+        for _ in range(6):
+            self.wait(0.09)
+            cur = grab(region)
+            if np.abs(cur.astype(np.int16) - prev.astype(np.int16)).mean() < 1.5:
+                return cur
+            prev = cur
+        return prev
 
     def find_color(self, k):
         e = self.s['palette'][k]
         r = self.s['palette_region']
+        pal = self.s['palette']
+        # 1) already on screen? (often: about a dozen colors are visible at once)
+        if self.cur_step is not None:
+            self.park()
+            pos = find_tile_fast(self.quick_grab(r), e, pal)
+            if pos:
+                return r[0] + pos[0], r[1] + pos[1]
+        # 2) scroll to where it was seen, and nearby positions
         for st in (e['step'], e['step'] - 1, e['step'] + 1, e['step'] - 2, e['step'] + 2):
             if st < 0:
                 continue
             self.goto_step(st)
-            best = None
-            for sw in find_swatches(grab(r)):
-                if not (0.8 * e['w'] <= sw['w'] <= 1.25 * e['w'] and 0.8 * e['h'] <= sw['h'] <= 1.25 * e['h']):
-                    continue
-                d = rgb_dist(sw['rgb'], e['rgb'])
-                if d < 40 and (best is None or d < best[0]):
-                    best = (d, sw)
-            if best:
-                return r[0] + best[1]['x'], r[1] + best[1]['y']
+            pos = find_tile_fast(self.quick_grab(r), e, pal)
+            if pos:
+                return r[0] + pos[0], r[1] + pos[1]
+        # 3) rewind to the top and search carefully
+        self.cur_step = None
+        for st in (e['step'], e['step'] - 1, e['step'] + 1):
+            if st < 0:
+                continue
+            self.goto_step(st)
+            for sw in find_swatches(self.quick_grab(r)):
+                if rgb_dist(sw['rgb'], e['rgb']) < 30 and 0.8 * e['w'] <= sw['w'] <= 1.25 * e['w']:
+                    return r[0] + sw['x'], r[1] + sw['y']
         raise PaintError('could not find palette color #%d %s on screen' % (k + 1, e['rgb']))
 
     def select_color(self, k):
         x, y = self.find_color(k)
+        f = self.frame
         self.move(x - 2, y)
-        self.wait(0.15)
+        self.wait(max(0.03, 2 * f))
         self.move(x, y)
-        self.wait(0.3)
+        self.wait(max(0.03, 2 * f))
         self.guard()
         self.io.down()
         try:
-            self.wait(0.06)
+            self.wait(max(0.03, 2 * f))
         finally:
             self.io.up()
-        self.wait(0.4)
+        self.wait(max(0.06, 3 * f))
 
     def read_cell(self, row, col):
         x, y = self.canvas.cell(col, row)
         img = grab((x - 4, y - 4, x + 5, y + 5))
         return np.median(img[3:6, 3:6].reshape(-1, 3), axis=0)
 
-    def learn_paint(self, k, row, col):
-        """Right after the first stroke of a color, read what it really painted."""
-        e = self.s['palette'][k]
-        if e.get('learned'):
-            return True
-        self.park()
-        self.wait(0.35)
-        got = self.read_cell(row, col)
-        blank = self.s.get('blank_rgb', DEFAULT_BLANK)
-        others = [o['paint'] for j, o in enumerate(self.s['palette']) if j != k and o.get('learned')]
-        if rgb_dist(got, blank) < 18 or any(rgb_dist(got, o) < 15 for o in others):
-            return False   # stroke may not have landed; try again on the next stroke
-        e['paint'] = [int(round(v)) for v in got]
-        e['learned'] = True
-        self.log('Color %d paints %s' % (k + 1, e['paint']))
-        return True
+    def refs(self):
+        pal = [e.get('paint', e['rgb']) for e in self.s['palette']]
+        return pal + [self.s.get('blank_rgb', DEFAULT_BLANK)]
 
-    def paint_strokes(self, strokes, start=0, progress=None):
+    def verify_batch(self, k, batch):
+        """Look at the strokes just painted: repaint any missed cells right away,
+        and tune the speed - slower if the game missed some, faster if not."""
+        cells = sorted(set(c for st in batch for c in stroke_cells(st)))
+        if self.last_cell is not None:     # the cursor ring can hide the last cell
+            lr, lc = self.last_cell
+            cells = [c for c in cells if abs(c[0] - lr) > 1 or abs(c[1] - lc) > 1]
+        if not cells:
+            return
+        self.park()
+        self.wait(max(0.05, 3 * self.frame))
+        obs = self.sample_cells(grab())
+        e = self.s['palette'][k]
+        rr = np.array([c[0] for c in cells])
+        cc = np.array([c[1] for c in cells])
+        vals = obs[rr, cc]
+        if not e.get('learned'):
+            med = np.median(vals, axis=0)
+            blank = self.s.get('blank_rgb', DEFAULT_BLANK)
+            near = np.sqrt(((vals - med) ** 2).sum(1)) < 20
+            if near.mean() > 0.6 and rgb_dist(med, blank) > 18:
+                e['paint'] = [int(round(v)) for v in med]
+                e['learned'] = True
+        got = nearest(rgb2lab(vals), rgb2lab(np.array(self.refs(), float)))
+        miss = [cells[i] for i in np.nonzero(got != k)[0]]
+        frac = len(miss) / len(cells)
+        if self.mode == 'auto':
+            if frac > 0.05:
+                self.frame = min(SPEED_PRESETS['safe'], self.frame * (1.6 if frac > 0.2 else 1.25))
+                self.clean_batches = 0
+            else:
+                self.clean_batches += 1
+                if self.clean_batches >= 2:
+                    self.frame = max(0.012, self.frame * 0.88)
+                    self.clean_batches = 0
+            self.s['frame_auto'] = round(self.frame, 4)
+        if not miss:
+            return
+        if frac > 0.5:
+            self.log('Most of the last strokes did not show up - picking the color again.')
+            self.select_color(k)
+        for st in runs_from_cells({k: set(miss)}, [k]):
+            self.stroke(*st[1:])
+
+    def paint_strokes(self, strokes, start=0, progress=None, check_every=30):
         cur = None
         total = len(strokes)
-        pending = None
+        batch = []
         for n in range(start, total):
-            k, row, c0, c1 = strokes[n]
+            st = strokes[n]
+            k = st[0]
             if k != cur:
-                self.hud('Painting %d / %d  -  switching to color %d   (F8 = stop)' % (n, total, k + 1))
+                if batch:
+                    self.verify_batch(cur, batch)
+                    batch = []
+                self.hud('Painting %d / %d  -  color %d   (F8 = stop)' % (n, total, k + 1))
                 self.select_color(k)
                 cur = k
-                pending = k if not self.s['palette'][k].get('learned') else None
-            self.stroke(row, c0, c1)
-            if pending is not None and self.learn_paint(k, row, (c0 + c1) // 2):
-                pending = None
+            self.stroke(*st[1:])
+            batch.append(st)
+            if len(batch) >= check_every:
+                self.verify_batch(k, batch)
+                batch = []
             if progress:
                 progress(n + 1, total)
-            if n % 20 == 0:
+            if n % 25 == 0:
                 self.hud('Painting %d / %d   (F8 = stop)' % (n + 1, total))
+        if batch:
+            self.verify_batch(cur, batch)
 
     # ---- reading the canvas -------------------------------------------------
     def sample_cells(self, shot):
@@ -928,7 +1121,7 @@ class Painter:
 
     def measure_blank(self):
         self.park()
-        self.wait(0.3)
+        self.wait(0.2)
         obs = self.sample_cells(grab())
         self.s['blank_rgb'] = [int(v) for v in np.median(obs.reshape(-1, 3), axis=0)]
         self.log('Blank canvas color measured: %s' % self.s['blank_rgb'])
@@ -936,24 +1129,20 @@ class Painter:
     def check_and_fix(self, design, passes=3):
         m = int(self.s['margin'])
         h, w = design.shape
-        pal = [e.get('paint', e['rgb']) for e in self.s['palette']]
         order = color_order(design)
         for p in range(passes + 1):
             self.park()
-            self.wait(0.6)
+            self.wait(0.3)
             obs = self.sample_cells(grab())[m:m + h, m:m + w]
+            pal = [e.get('paint', e['rgb']) for e in self.s['palette']]
             refs = [list(c) for c in pal]
-            # adapt a reference color when the canvas draws it a bit differently than its swatch
             for k in order:
                 cells = obs[design == k]
                 med = np.median(cells, axis=0)
                 if len(cells) >= 8 and rgb_dist(med, refs[k]) > 15 and \
                         all(rgb_dist(med, pal[j]) > 25 for j in range(len(pal)) if j != k):
                     refs[k] = [float(v) for v in med]
-                    if p == 0:   # remember the real painted color for next time
-                        self.s['palette'][k]['paint'] = [int(v) for v in med]
-                        self.log('Learned the painted color of palette color %d: %s' %
-                                 (k + 1, self.s['palette'][k]['paint']))
+                    self.s['palette'][k]['paint'] = [int(v) for v in med]
             classes = refs + [self.s.get('blank_rgb', DEFAULT_BLANK)]
             got = nearest(rgb2lab(obs), rgb2lab(np.array(classes)))
             wrong = np.argwhere(got != design)
@@ -962,7 +1151,7 @@ class Painter:
                 lr, lc = self.last_cell
                 keep = []
                 for r, c in wrong:
-                    if abs(r + m - lr) <= 2 and abs(c + m - lc) <= 2:
+                    if abs(r + m - lr) <= 1 and abs(c + m - lc) <= 1:
                         skipped += 1
                     else:
                         keep.append((r, c))
@@ -977,7 +1166,7 @@ class Painter:
             by_color = {}
             for r, c in wrong:
                 by_color.setdefault(int(design[r, c]), set()).add((int(r) + m, int(c) + m))
-            self.paint_strokes(runs_from_cells(by_color, order))
+            self.paint_strokes(runs_from_cells(by_color, order), check_every=10 ** 9)
         return 0
 
     # ---- calibration ----------------------------------------------------------
@@ -1004,7 +1193,7 @@ class Painter:
         """Grab the palette once it has stopped moving (scrolling is animated)."""
         prev = grab(region).astype(np.int16)
         for _ in range(tries):
-            self.wait(0.2)
+            self.wait(0.15)
             cur = grab(region).astype(np.int16)
             if np.abs(cur - prev).mean() < 1.5:
                 return cur.astype(np.uint8)
@@ -1298,10 +1487,53 @@ def main():
     from tkinter import filedialog, messagebox, ttk
     from PIL import ImageTk
 
+    BG, CARD, LINE = '#14161b', '#1d2027', '#2a2e37'
+    TEXT, MUTED, ACCENT, OK = '#eceef2', '#8b929e', '#4c8dff', '#34d399'
+    PREVIEW_CELL = 5
+
+    def apply_theme(root):
+        st = ttk.Style(root)
+        st.theme_use('clam')
+        base = ('Segoe UI', 10)
+        root.configure(bg=BG)
+        root.option_add('*Font', base)
+        st.configure('.', background=BG, foreground=TEXT, fieldbackground=CARD, bordercolor=LINE,
+                     lightcolor=CARD, darkcolor=CARD, troughcolor=LINE, focuscolor=ACCENT, font=base)
+        st.configure('TFrame', background=BG)
+        st.configure('Card.TFrame', background=CARD)
+        st.configure('TLabel', background=BG, foreground=TEXT)
+        st.configure('Card.TLabel', background=CARD, foreground=TEXT)
+        st.configure('Muted.TLabel', background=CARD, foreground=MUTED, font=('Segoe UI', 9))
+        st.configure('Head.TLabel', background=CARD, foreground=MUTED, font=('Segoe UI', 9, 'bold'))
+        st.configure('Title.TLabel', background=BG, foreground=TEXT, font=('Segoe UI Semibold', 15))
+        st.configure('Ver.TLabel', background=BG, foreground=MUTED, font=('Segoe UI', 9))
+        st.configure('Chip.TLabel', background=CARD, foreground=MUTED, padding=(10, 3), font=('Segoe UI', 9))
+        st.configure('ChipOk.TLabel', background=CARD, foreground=OK, padding=(10, 3), font=('Segoe UI', 9, 'bold'))
+        st.configure('TButton', background=LINE, foreground=TEXT, borderwidth=0, padding=(12, 7), relief='flat')
+        st.map('TButton', background=[('pressed', '#3a3f4b'), ('active', '#343945')])
+        st.configure('Accent.TButton', background=ACCENT, foreground='#ffffff', font=('Segoe UI Semibold', 11),
+                     padding=(14, 10))
+        st.map('Accent.TButton', background=[('pressed', '#3a74d6'), ('active', '#5f9bff')])
+        st.configure('Link.TButton', background=CARD, foreground=MUTED, padding=(4, 2), font=('Segoe UI', 9))
+        st.map('Link.TButton', background=[('active', CARD)], foreground=[('active', TEXT)])
+        st.configure('Seg.TRadiobutton', background=LINE, foreground=MUTED, padding=(10, 6), anchor='center')
+        st.layout('Seg.TRadiobutton', [('Radiobutton.padding', {'sticky': 'nswe', 'children': [
+            ('Radiobutton.label', {'sticky': 'nswe'})]})])
+        st.map('Seg.TRadiobutton', background=[('selected', ACCENT), ('active', '#343945')],
+               foreground=[('selected', '#ffffff'), ('active', TEXT)])
+        st.configure('TCheckbutton', background=CARD, foreground=TEXT, indicatorbackground=LINE,
+                     indicatorforeground=TEXT)
+        st.map('TCheckbutton', background=[('active', CARD)], indicatorbackground=[('selected', ACCENT)])
+        st.configure('Horizontal.TScale', background=CARD, troughcolor=LINE, sliderthickness=14)
+        st.configure('TSpinbox', fieldbackground=LINE, foreground=TEXT, arrowcolor=TEXT, padding=2)
+        st.configure('Horizontal.TProgressbar', background=ACCENT, troughcolor=LINE, thickness=6,
+                     borderwidth=0)
+
     class App:
         def __init__(self, root):
             self.root = root
-            root.title('Card Painter %s - Make Cards' % VERSION)
+            root.title('Card Painter')
+            apply_theme(root)
             self.s = load_settings()
             self.io = WinIO() if IS_WIN else None
             self.q = queue.Queue()
@@ -1312,117 +1544,205 @@ def main():
             self.strokes = None
             self.done_n = 0
             self._tk_imgs = []
+            self._rebuild_job = None
+            self._built_with = None
 
-            main = ttk.Frame(root, padding=8)
-            main.grid(sticky='nsew')
-            left = ttk.Frame(main)
-            left.grid(row=0, column=0, sticky='n')
-            right = ttk.Frame(main)
-            right.grid(row=0, column=1, sticky='n', padx=(10, 0))
+            outer = ttk.Frame(root, padding=14)
+            outer.grid(sticky='nsew')
 
-            self.pv = tk.Canvas(left, width=96 * 5, height=64 * 5, bg='#222', highlightthickness=0)
+            # header
+            head = ttk.Frame(outer)
+            head.grid(row=0, column=0, columnspan=2, sticky='ew', pady=(0, 10))
+            ttk.Label(head, text='Card Painter', style='Title.TLabel').pack(side='left')
+            ttk.Label(head, text='  v' + VERSION, style='Ver.TLabel').pack(side='left', pady=(6, 0))
+            self.chip_pal = ttk.Label(head, style='Chip.TLabel')
+            self.chip_pal.pack(side='right', padx=(6, 0))
+            self.chip_can = ttk.Label(head, style='Chip.TLabel')
+            self.chip_can.pack(side='right')
+
+            # preview card
+            left = ttk.Frame(outer, style='Card.TFrame', padding=12)
+            left.grid(row=1, column=0, sticky='nsew')
+            self.pv = tk.Canvas(left, width=96 * PREVIEW_CELL, height=64 * PREVIEW_CELL, bg=BG,
+                                highlightthickness=0, cursor='hand2')
             self.pv.grid(row=0, column=0)
-            self.info = ttk.Label(left, text='Open an image to start.')
-            self.info.grid(row=1, column=0, sticky='w', pady=(4, 0))
-            self.strip = tk.Canvas(left, width=96 * 5, height=22, highlightthickness=0)
-            self.strip.grid(row=2, column=0, pady=(4, 0))
+            self.pv.bind('<Button-1>', lambda _e: self.open_image())
+            self.pv.create_text(48 * PREVIEW_CELL, 32 * PREVIEW_CELL, fill=MUTED, font=('Segoe UI', 12),
+                                text='Click to open a picture')
+            self.info = ttk.Label(left, text='', style='Muted.TLabel')
+            self.info.grid(row=1, column=0, sticky='w', pady=(8, 0))
+            self.strip = tk.Canvas(left, width=96 * PREVIEW_CELL, height=10, bg=CARD, highlightthickness=0)
+            self.strip.grid(row=2, column=0, pady=(6, 0))
 
-            f1 = ttk.LabelFrame(right, text='1. Image', padding=6)
-            f1.grid(row=0, column=0, sticky='ew')
-            ttk.Button(f1, text='Open image...', command=self.open_image).grid(row=0, column=0, sticky='w')
-            ttk.Button(f1, text='Save preview', command=self.save_preview).grid(row=0, column=1, sticky='e')
+            # controls card
+            right = ttk.Frame(outer, style='Card.TFrame', padding=14)
+            right.grid(row=1, column=1, sticky='ns', padx=(12, 0))
+            right.columnconfigure(0, weight=1)
+            right.columnconfigure(1, weight=1)
+            r = 0
+            ttk.Label(right, text='PICTURE', style='Head.TLabel').grid(row=r, column=0, columnspan=2, sticky='w')
+            r += 1
+            ttk.Button(right, text='Open picture...', command=self.open_image).grid(
+                row=r, column=0, columnspan=2, sticky='ew', pady=(6, 6))
+            r += 1
             self.mode = tk.StringVar(value='fill')
-            ttk.Radiobutton(f1, text='Fill card (crop)', value='fill', variable=self.mode,
-                            command=self.rebuild).grid(row=1, column=0, sticky='w')
-            ttk.Radiobutton(f1, text='Fit whole image', value='fit', variable=self.mode,
-                            command=self.rebuild).grid(row=1, column=1, sticky='w')
+            seg = ttk.Frame(right, style='Card.TFrame')
+            seg.grid(row=r, column=0, columnspan=2, sticky='ew')
+            for i, (val, txt) in enumerate((('fill', 'Fill card'), ('fit', 'Fit picture'))):
+                seg.columnconfigure(i, weight=1)
+                ttk.Radiobutton(seg, text=txt, value=val, variable=self.mode, style='Seg.TRadiobutton',
+                                command=self.rebuild).grid(row=0, column=i, sticky='ew', padx=(0 if i == 0 else 2, 0))
+            r += 1
+            self.adj_btn = ttk.Button(right, text='Adjust  \u25b8', style='Link.TButton', command=self.toggle_adjust)
+            self.adj_btn.grid(row=r, column=0, sticky='w', pady=(6, 0))
+            r += 1
+            self.adj = ttk.Frame(right, style='Card.TFrame')
+            self.adj.grid(row=r, column=0, columnspan=2, sticky='ew')
+            self.adj.columnconfigure(1, weight=1)
             self.contrast = tk.DoubleVar(value=1.15)
             self.sat = tk.DoubleVar(value=1.2)
-            for r, (lbl, var) in enumerate((('Contrast', self.contrast), ('Saturation', self.sat)), start=2):
-                ttk.Label(f1, text=lbl).grid(row=r, column=0, sticky='w')
-                ttk.Scale(f1, from_=0.5, to=2.0, variable=var,
-                          command=lambda _v: self.rebuild_later()).grid(row=r, column=1, sticky='ew')
+            for i, (lbl, var) in enumerate((('Contrast', self.contrast), ('Color', self.sat))):
+                ttk.Label(self.adj, text=lbl, style='Muted.TLabel').grid(row=i, column=0, sticky='w', padx=(0, 8))
+                ttk.Scale(self.adj, from_=0.5, to=2.0, variable=var,
+                          command=lambda _v: self.rebuild_later()).grid(row=i, column=1, sticky='ew', pady=2)
             self.dither = tk.BooleanVar(value=False)
             self.cleanup = tk.BooleanVar(value=True)
-            ttk.Checkbutton(f1, text='Dither (more shades, noisier)', variable=self.dither,
-                            command=self.rebuild).grid(row=4, column=0, columnspan=2, sticky='w')
-            ttk.Checkbutton(f1, text='Clean up stray pixels', variable=self.cleanup,
-                            command=self.rebuild).grid(row=5, column=0, columnspan=2, sticky='w')
-            ttk.Label(f1, text='Border cells').grid(row=6, column=0, sticky='w')
+            ttk.Checkbutton(self.adj, text='More shades (dither)', variable=self.dither,
+                            command=self.rebuild).grid(row=2, column=0, columnspan=2, sticky='w', pady=(4, 0))
+            ttk.Checkbutton(self.adj, text='Clean up stray pixels', variable=self.cleanup,
+                            command=self.rebuild).grid(row=3, column=0, columnspan=2, sticky='w')
+            ttk.Label(self.adj, text='Border', style='Muted.TLabel').grid(row=4, column=0, sticky='w', pady=(4, 0))
             self.margin = tk.IntVar(value=int(self.s.get('margin', 2)))
-            ttk.Spinbox(f1, from_=0, to=6, width=5, textvariable=self.margin,
-                        command=self.rebuild).grid(row=6, column=1, sticky='w')
+            ttk.Spinbox(self.adj, from_=0, to=6, width=4, textvariable=self.margin,
+                        command=self.rebuild).grid(row=4, column=1, sticky='w', pady=(4, 0))
+            self.adj.grid_remove()
+            r += 1
 
-            f2 = ttk.LabelFrame(right, text='2. Calibrate (one time)', padding=6)
-            f2.grid(row=1, column=0, sticky='ew', pady=(8, 0))
-            ttk.Button(f2, text='Canvas corners', command=self.cal_canvas).grid(row=0, column=0, sticky='ew')
-            ttk.Button(f2, text='Color palette', command=self.cal_palette).grid(row=0, column=1, sticky='ew')
-            ttk.Button(f2, text='Show calibration', command=self.show_cal).grid(row=1, column=0,
-                                                                                 columnspan=2, sticky='ew')
-            self.cal_lbl = ttk.Label(f2, text='')
-            self.cal_lbl.grid(row=2, column=0, columnspan=2, sticky='w')
+            ttk.Label(right, text='SETUP  (once)', style='Head.TLabel').grid(row=r, column=0, columnspan=2,
+                                                                         sticky='w', pady=(16, 0))
+            r += 1
+            self.btn_can = ttk.Button(right, text='Canvas', command=self.cal_canvas)
+            self.btn_can.grid(row=r, column=0, sticky='ew', pady=(6, 0), padx=(0, 3))
+            self.btn_pal = ttk.Button(right, text='Palette', command=self.cal_palette)
+            self.btn_pal.grid(row=r, column=1, sticky='ew', pady=(6, 0), padx=(3, 0))
+            r += 1
+            ttk.Button(right, text='Check setup', style='Link.TButton', command=self.show_cal).grid(
+                row=r, column=0, sticky='w', pady=(4, 0))
+            r += 1
 
-            f3 = ttk.LabelFrame(right, text='3. Paint', padding=6)
-            f3.grid(row=2, column=0, sticky='ew', pady=(8, 0))
-            ttk.Label(f3, text='Speed').grid(row=0, column=0, sticky='w')
-            self.speed = tk.DoubleVar(value=float(self.s.get('speed', 1.0)))
-            ttk.Scale(f3, from_=0.5, to=2.0, variable=self.speed,
-                      command=lambda _v: self.update_info()).grid(row=0, column=1, sticky='ew')
-            ttk.Button(f3, text='Paint from start', command=lambda: self.paint(False)).grid(row=1, column=0,
-                                                                                           sticky='ew')
-            ttk.Button(f3, text='Resume', command=lambda: self.paint(True)).grid(row=1, column=1, sticky='ew')
-            ttk.Button(f3, text='Check & fix only', command=self.check_only).grid(row=2, column=0,
-                                                                                columnspan=2, sticky='ew')
-            self.bar = ttk.Progressbar(f3, length=220, mode='determinate')
-            self.bar.grid(row=3, column=0, columnspan=2, pady=(6, 0), sticky='ew')
-            ttk.Label(right, text='F8 stops at any time.\nNever clicks DONE - you finish the card.',
-                      foreground='#a33').grid(row=3, column=0, sticky='w', pady=(8, 0))
+            ttk.Label(right, text='PAINT', style='Head.TLabel').grid(row=r, column=0, columnspan=2,
+                                                                  sticky='w', pady=(16, 0))
+            r += 1
+            self.speed = tk.StringVar(value=self.s.get('speed_mode', 'auto'))
+            seg2 = ttk.Frame(right, style='Card.TFrame')
+            seg2.grid(row=r, column=0, columnspan=2, sticky='ew', pady=(6, 0))
+            for i, (val, txt) in enumerate((('safe', 'Safe'), ('auto', 'Auto'), ('turbo', 'Turbo'))):
+                seg2.columnconfigure(i, weight=1)
+                ttk.Radiobutton(seg2, text=txt, value=val, variable=self.speed, style='Seg.TRadiobutton',
+                                command=self.update_info).grid(row=0, column=i, sticky='ew',
+                                                               padx=(0 if i == 0 else 2, 0))
+            r += 1
+            self.paint_btn = ttk.Button(right, text='Paint', style='Accent.TButton', command=self.paint_click)
+            self.paint_btn.grid(row=r, column=0, columnspan=2, sticky='ew', pady=(10, 0))
+            r += 1
+            row2 = ttk.Frame(right, style='Card.TFrame')
+            row2.grid(row=r, column=0, columnspan=2, sticky='ew')
+            self.restart_btn = ttk.Button(row2, text='Start over', style='Link.TButton',
+                                          command=lambda: self.paint(False))
+            ttk.Button(row2, text='Fix only', style='Link.TButton', command=self.check_only).pack(side='right')
+            r += 1
+            self.bar = ttk.Progressbar(right, mode='determinate')
+            self.bar.grid(row=r, column=0, columnspan=2, sticky='ew', pady=(8, 0))
+            r += 1
+            self.status = ttk.Label(right, text='F8 stops at any time', style='Muted.TLabel')
+            self.status.grid(row=r, column=0, columnspan=2, sticky='w', pady=(4, 0))
 
-            self.logbox = tk.Text(main, height=9, width=100, state='disabled', wrap='word')
-            self.logbox.grid(row=1, column=0, columnspan=2, pady=(8, 0), sticky='ew')
+            # details (log) live under the preview, hidden by default
+            left.rowconfigure(3, weight=1)
+            self.det_btn = ttk.Button(left, text='Details  \u25b8', style='Link.TButton', command=self.toggle_log)
+            self.det_btn.grid(row=3, column=0, sticky='sw', pady=(10, 0))
+            self.logbox = tk.Text(left, height=7, width=60, bg=BG, fg=MUTED, insertbackground=TEXT, relief='flat',
+                                  font=('Consolas', 9), state='disabled', wrap='word', highlightthickness=0)
+            self.logbox.grid(row=4, column=0, sticky='ew', pady=(4, 0))
+            self.logbox.grid_remove()
+            ttk.Label(outer, text='Never clicks DONE \u2014 you finish the card.', style='Ver.TLabel').grid(
+                row=2, column=0, columnspan=2, sticky='e', pady=(8, 0))
 
             self.hud_win = tk.Toplevel(root)
             self.hud_win.overrideredirect(True)
             self.hud_win.attributes('-topmost', True)
-            self.hud_lbl = tk.Label(self.hud_win, text='', bg='#111', fg='#fff',
-                                    font=('Segoe UI', 12, 'bold'), padx=14, pady=8, wraplength=640, width=60)
+            self.hud_lbl = tk.Label(self.hud_win, text='', bg='#0d0f13', fg=TEXT, font=('Segoe UI Semibold', 11),
+                                    padx=16, pady=8, wraplength=640, width=60)
             self.hud_lbl.pack()
             self.hud_win.withdraw()
 
-            self._rebuild_job = None
-            self.update_cal_label()
+            self.refresh_state()
             self.draw_strip()
             if not IS_WIN:
                 self.log('Not running on Windows: painting is disabled (preview still works).')
             else:
                 self.log('Display: ' + self.io.info)
+            root.resizable(False, False)
             root.after(60, self.poll)
 
-        # ---- helpers --------------------------------------------------------
+        # ---- small helpers ---------------------------------------------------
+        def toggle_adjust(self):
+            if self.adj.winfo_ismapped():
+                self.adj.grid_remove()
+                self.adj_btn.configure(text='Adjust  \u25b8')
+            else:
+                self.adj.grid()
+                self.adj_btn.configure(text='Adjust  \u25be')
+
+        def toggle_log(self):
+            if self.logbox.winfo_ismapped():
+                self.logbox.grid_remove()
+                self.det_btn.configure(text='Details  \u25b8')
+            else:
+                self.logbox.grid()
+                self.det_btn.configure(text='Details  \u25be')
+
         def log(self, msg):
             self.logbox.configure(state='normal')
             self.logbox.insert('end', msg + '\n')
             self.logbox.see('end')
             self.logbox.configure(state='disabled')
 
+        def set_status(self, msg):
+            self.status.configure(text=msg)
+
         def palette_rgb(self):
             if self.s.get('palette'):
                 return [e.get('paint', e['rgb']) for e in self.s['palette']]
             return DEFAULT_PALETTE
 
+        def refresh_state(self):
+            can = bool(self.s.get('corners'))
+            pal = bool(self.s.get('palette'))
+            self.chip_can.configure(text=('\u2713 Canvas' if can else '\u25cb Canvas'),
+                                    style='ChipOk.TLabel' if can else 'Chip.TLabel')
+            self.chip_pal.configure(text=('\u2713 Palette %d' % len(self.s['palette']) if pal else '\u25cb Palette'),
+                                    style='ChipOk.TLabel' if pal else 'Chip.TLabel')
+            self.btn_can.configure(text='\u2713 Canvas' if can else 'Canvas')
+            self.btn_pal.configure(text='\u2713 Palette' if pal else 'Palette')
+            resumable = self.strokes and 0 < self.done_n < len(self.strokes)
+            self.paint_btn.configure(text='Resume' if resumable else 'Paint')
+            if resumable:
+                self.restart_btn.pack(side='left')
+            else:
+                self.restart_btn.pack_forget()
+
+        # kept for older callers
         def update_cal_label(self):
-            parts = ['Canvas: %s' % ('OK' if self.s.get('corners') else 'not set'),
-                     'Palette: %s' % ('%d colors' % len(self.s['palette']) if self.s.get('palette')
-                                      else 'not set (preview uses default colors)')]
-            self.cal_lbl.configure(text='   '.join(parts))
+            self.refresh_state()
 
         def draw_strip(self):
             self.strip.delete('all')
             pal = self.palette_rgb()
-            wdt = 96 * 5 / max(1, len(pal))
+            wdt = 96 * PREVIEW_CELL / max(1, len(pal))
             for i, c in enumerate(pal):
-                self.strip.create_rectangle(i * wdt, 0, (i + 1) * wdt, 22, outline='',
-                                            fill='#%02x%02x%02x' % tuple(c))
+                self.strip.create_rectangle(i * wdt, 0, (i + 1) * wdt, 10, outline='',
+                                            fill='#%02x%02x%02x' % tuple(int(v) for v in c))
 
         def show_hud(self, text):
             # Only change the text while it is showing: re-showing the window
@@ -1443,9 +1763,12 @@ def main():
                         self.log(val)
                     elif kind == 'hud':
                         self.show_hud(val)
+                        self.set_status(val.split('   ')[0])
                     elif kind == 'progress':
                         self.done_n = val[0]
                         self.bar.configure(maximum=val[1], value=val[0])
+                    elif kind == 'status':
+                        self.set_status(val)
                     elif kind == 'error':
                         self.log('ERROR: ' + val)
                         self.root.deiconify()
@@ -1457,10 +1780,10 @@ def main():
                         self.hud_win.withdraw()
                         self.root.deiconify()
                         save_settings(self.s)
-                        self.update_cal_label()
                         self.draw_strip()
-                        if getattr(self, '_built_with', None) != tuple(map(tuple, self.palette_rgb())):
+                        if self._built_with != tuple(map(tuple, self.palette_rgb())):
                             self.rebuild()
+                        self.refresh_state()
             except queue.Empty:
                 pass
             self.root.after(60, self.poll)
@@ -1472,7 +1795,7 @@ def main():
                 messagebox.showinfo('Card Painter', 'This part only works on Windows with Roblox open.')
                 return
             self.busy = True
-            self.s['speed'] = float(self.speed.get())
+            self.s['speed_mode'] = self.speed.get()
             self.s['margin'] = int(self.margin.get())
             self.root.withdraw()
             self.show_hud(name + '...')
@@ -1487,6 +1810,7 @@ def main():
                     q.put(('log', name + ' finished.'))
                 except Stop as e:
                     q.put(('log', '%s stopped: %s' % (name, e)))
+                    q.put(('status', 'Stopped: %s' % e))
                 except PaintError as e:
                     q.put(('error', '%s: %s' % (name, e)))
                 except Exception:
@@ -1502,7 +1826,9 @@ def main():
 
         # ---- image ------------------------------------------------------------
         def open_image(self):
-            path = filedialog.askopenfilename(filetypes=[('Images', '*.png *.jpg *.jpeg *.bmp *.gif *.webp'),
+            if self.busy:
+                return
+            path = filedialog.askopenfilename(filetypes=[('Pictures', '*.png *.jpg *.jpeg *.bmp *.gif *.webp'),
                                                          ('All files', '*.*')])
             if not path:
                 return
@@ -1510,7 +1836,7 @@ def main():
                 self.src = Image.open(path)
                 self.src.load()
             except Exception as e:
-                messagebox.showerror('Card Painter', 'Could not open that image:\n%s' % e)
+                messagebox.showerror('Card Painter', 'Could not open that picture:\n%s' % e)
                 return
             self.src_path = path
             self.log('Opened %s (%dx%d)' % (os.path.basename(path), *self.src.size))
@@ -1530,8 +1856,7 @@ def main():
             except Exception:
                 m = 2
             gw, gh = self.s['grid_w'], self.s['grid_h']
-            tw, th = gw - 2 * m, gh - 2 * m
-            self.design = image_to_grid(self.src, tw, th, self.palette_rgb(), self.mode.get(),
+            self.design = image_to_grid(self.src, gw - 2 * m, gh - 2 * m, self.palette_rgb(), self.mode.get(),
                                         self.contrast.get(), self.sat.get(), self.dither.get(),
                                         self.cleanup.get())
             self.strokes = plan_strokes(self.design, offset=m)
@@ -1539,43 +1864,35 @@ def main():
             self.done_n = 0
             self.bar.configure(value=0)
             img = render_preview(self.design, self.palette_rgb(), gw, gh, m,
-                                 self.s.get('blank_rgb', DEFAULT_BLANK))
+                                 self.s.get('blank_rgb', DEFAULT_BLANK), cell=PREVIEW_CELL)
             tkimg = ImageTk.PhotoImage(img)
             self._tk_imgs = [tkimg]
-            self.pv.configure(width=img.width, height=img.height)
             self.pv.delete('all')
             self.pv.create_image(0, 0, anchor='nw', image=tkimg)
             self.update_info()
+            self.refresh_state()
 
         def update_info(self):
             if not self.strokes:
                 return
-            secs = estimate_seconds(self.strokes, float(self.speed.get()))
-            n_col = len(set(int(v) for v in np.unique(self.design)))
-            self.info.configure(text='%d colors  -  %d strokes  -  about %d min %02d s to paint' %
+            mode = self.speed.get()
+            frame = float(self.s.get('frame_auto', SPEED_PRESETS['auto'])) if mode == 'auto' \
+                else SPEED_PRESETS.get(mode, SPEED_PRESETS['auto'])
+            secs = estimate_seconds(self.strokes, frame)
+            n_col = len(np.unique(self.design))
+            self.info.configure(text='%d colors  \u00b7  %d strokes  \u00b7  about %d min %02d s' %
                                 (n_col, len(self.strokes), secs // 60, secs % 60))
 
-        def save_preview(self):
-            if self.design is None:
-                return
-            m = int(self.margin.get())
-            img = render_preview(self.design, self.palette_rgb(), self.s['grid_w'], self.s['grid_h'], m,
-                                 self.s.get('blank_rgb', DEFAULT_BLANK), cell=8)
-            base = os.path.splitext(self.src_path or os.path.join(APP_DIR, 'card'))[0]
-            out = base + '_card_preview.png'
-            img.save(out)
-            self.log('Saved preview: %s' % out)
-
-        # ---- calibration ------------------------------------------------------
+        # ---- setup ------------------------------------------------------------
         def cal_canvas(self):
             def job(p):
                 p.calibrate_canvas()
                 self.q.put(('image', calibration_image(grab(), p.s)))
-            self.run_job('Canvas calibration', job)
+            self.run_job('Canvas setup', job)
 
         def cal_palette(self):
             if not self.s.get('corners'):
-                messagebox.showinfo('Card Painter', 'Calibrate the canvas corners first.')
+                messagebox.showinfo('Card Painter', 'Set up the canvas first.')
                 return
 
             def job(p):
@@ -1585,7 +1902,7 @@ def main():
                 if sheet is not None:
                     sheet.save(os.path.join(APP_DIR, 'palette_scan.png'))
                     self.q.put(('image', sheet))
-            self.run_job('Palette calibration', job)
+            self.run_job('Palette setup', job)
 
         def show_cal(self):
             if not IS_WIN:
@@ -1596,48 +1913,53 @@ def main():
 
         def popup_image(self, img):
             top = tk.Toplevel(self.root)
-            top.title('Calibration check - dots should sit in the middle of every tile')
+            top.title('Setup check - dots should sit in the middle of every tile')
+            top.configure(bg=BG)
             sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
             scale = min(1.0, (sw * 0.85) / img.width, (sh * 0.8) / img.height)
             if scale < 1.0:
                 img = img.resize((int(img.width * scale), int(img.height * scale)), Image.LANCZOS)
             tkimg = ImageTk.PhotoImage(img)
-            lbl = tk.Label(top, image=tkimg)
+            lbl = tk.Label(top, image=tkimg, bg=BG)
             lbl.image = tkimg
-            lbl.pack()
+            lbl.pack(padx=8, pady=8)
 
         # ---- painting -----------------------------------------------------------
         def ready_to_paint(self):
             if self.design is None:
-                messagebox.showinfo('Card Painter', 'Open an image first.')
+                messagebox.showinfo('Card Painter', 'Open a picture first.')
                 return False
             if not (self.s.get('corners') and self.s.get('palette')):
-                messagebox.showinfo('Card Painter', 'Calibrate the canvas and the palette first.')
+                messagebox.showinfo('Card Painter', 'Set up the canvas and the palette first.')
                 return False
             return True
+
+        def paint_click(self):
+            self.paint(bool(self.strokes) and 0 < self.done_n < len(self.strokes))
 
         def paint(self, resume):
             if not self.ready_to_paint():
                 return
-            # the plan must use the calibrated palette
-            self.rebuild_if_palette_changed()
+            if self._built_with != tuple(map(tuple, self.palette_rgb())):
+                self.rebuild()
             start = self.done_n if resume else 0
-            if resume and start >= len(self.strokes):
-                messagebox.showinfo('Card Painter', 'Already finished. Use "Check & fix only".')
-                return
             strokes, design = self.strokes, self.design
 
             def job(p):
                 p.ensure_roblox()
                 if start == 0:
                     p.measure_blank()
+                t0 = time.time()
                 p.paint_strokes(strokes, start,
                                 progress=lambda n, t: self.q.put(('progress', (n, t))))
                 p.hud('Checking the card...')
                 left = p.check_and_fix(design)
                 p.goto_step(0)
-                p.log('Done. %s' % ('The card matches the plan.' if left == 0 else
-                                    '%d cells may still be off.' % left))
+                mins = (time.time() - t0) / 60
+                msg = ('Done in %.1f min \u2014 the card matches.' % mins if left == 0 else
+                       'Done in %.1f min \u2014 %d cells may be off.' % (mins, left))
+                p.log(msg)
+                self.q.put(('status', msg))
             self.run_job('Painting', job)
 
         def check_only(self):
@@ -1647,12 +1969,9 @@ def main():
 
             def job(p):
                 p.ensure_roblox()
-                p.check_and_fix(design)
-            self.run_job('Check & fix', job)
-
-        def rebuild_if_palette_changed(self):
-            if getattr(self, '_built_with', None) != tuple(map(tuple, self.palette_rgb())):
-                self.rebuild()
+                left = p.check_and_fix(design)
+                self.q.put(('status', 'Fix done \u2014 %d cells may be off.' % left if left else 'Fix done.'))
+            self.run_job('Fixing', job)
 
     root = tk.Tk()
     App(root)
