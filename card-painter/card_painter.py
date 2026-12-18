@@ -27,7 +27,7 @@ import traceback
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance
 
-VERSION = '1.4.3'
+VERSION = '1.4.4'
 # New versions are published here; START.bat checks it every time you launch.
 UPDATE_BASE = 'https://raw.githubusercontent.com/mynamejeff625-png/share/main/card-painter/'
 UPDATE_FILES = ['card_painter.py', 'HOW_TO_USE.txt']
@@ -805,6 +805,48 @@ class WinIO:
 # --------------------------------------------------------------------------
 # The painter
 # --------------------------------------------------------------------------
+def read_scrollbar(img):
+    """Find the palette's yellow scroll-bar handle in an image of the strip
+    beside the palette. Returns {'top': bool, 'bottom': bool} - bottom means the
+    handle has reached the end of its track (the list is scrolled all the way
+    down) - or None if no handle is visible."""
+    a = img.astype(np.int16)
+    r, g, b = a[..., 0], a[..., 1], a[..., 2]
+    yellow = (r > 220) & (g > 165) & (b < 150) & (r - b > 100)
+    cols = yellow.sum(0)
+    if cols.max() < 8:
+        return None
+    strong = np.nonzero(cols >= 0.8 * cols.max())[0]
+    cx = int(round(np.median(strong)))          # middle of the handle, over its track
+    col = yellow[:, max(0, cx - 1):cx + 2].any(1)
+    edges = np.diff(np.r_[0, col.astype(np.int8), 0])
+    starts, ends = np.nonzero(edges == 1)[0], np.nonzero(edges == -1)[0]
+    if not len(starts):
+        return None
+    i = int(np.argmax(ends - starts))
+    t0, t1 = int(starts[i]), int(ends[i])
+    th = t1 - t0
+    if th < 12:
+        return None
+    dark = (a[:, max(0, cx - 2):cx + 3].max(2) < 120).any(1)     # the track is a dark line
+
+    def dark_run(rows):
+        n = 0
+        skipped = 0
+        for y in rows:
+            if dark[y]:
+                n += 1
+            elif n == 0 and skipped < 5:   # handle shading / outline just past its end
+                skipped += 1
+            else:
+                break
+        return n
+    below = dark_run(range(t1, a.shape[0]))
+    above = dark_run(range(t0 - 1, -1, -1))
+    lim = max(9, int(0.1 * th))
+    return {'top': above <= lim, 'bottom': below <= lim, 'above': above, 'below': below}
+
+
 def find_tile_fast(img, e, palette):
     """Find one known color tile in a palette view quickly: only the narrow
     strip of its own column is examined, tile by tile."""
@@ -1222,7 +1264,15 @@ class Painter:
         step = 0
         img = self.stable_grab(region)
         self.scan_steps = 1
+        first = find_swatches(img)
+        tw0 = float(np.median([t['w'] for t in first])) if first else (region[2] - region[0]) / 3.0
+        sb_box = [region[2] - 0.6 * tw0, region[1], region[2] + 0.9 * tw0, region[3]]
+        if hasattr(self.io, 'sw'):
+            sb_box[2] = min(sb_box[2], self.io.sw)
+        bar_seen = False
         while True:
+            sb = read_scrollbar(grab(sb_box))
+            bar_seen = bar_seen or sb is not None
             sws = find_swatches(img)
             new = 0
             for sw in sws:
@@ -1238,18 +1288,27 @@ class Painter:
                 new += 1
                 self.log('  color %d: rgb%s (scroll %d)' % (len(found), tuple(sw['rgb']), step))
             self.scan_views.append((img, sws))
-            if step >= 80:
+            if step >= 120:
                 break
-            # next notch; if the list does not move after a few tries, we are at the bottom
+            # next notch. If the list does not move, try again; while the
+            # scroll bar says we are not at the bottom yet, keep trying longer.
             moved = False
-            for attempt in range(5):
+            at_bottom = sb is not None and sb['bottom']
+            tries = 4 if at_bottom else (12 if sb is not None else 5)
+            for attempt in range(tries):
                 self.scroll_down(1)
                 self.park()
+                if attempt >= 3:
+                    self.wait(0.4)
                 nxt = self.stable_grab(region)
                 if np.abs(nxt.astype(np.int16) - img.astype(np.int16)).mean() >= 1.0:
                     moved = True
                     break
             if not moved:
+                if at_bottom:
+                    self.log('Scroll bar is at the bottom and the list stopped - every color is in view.')
+                elif bar_seen:
+                    self.log('Warning: the list stopped scrolling before the scroll bar reached the bottom.')
                 break
             step += 1
             self.cur_step = step
