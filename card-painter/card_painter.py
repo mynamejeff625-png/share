@@ -27,7 +27,7 @@ import traceback
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance
 
-VERSION = '1.5.0'
+VERSION = '1.6.0'
 # New versions are published here; START.bat checks it every time you launch.
 UPDATE_BASE = 'https://raw.githubusercontent.com/mynamejeff625-png/share/main/card-painter/'
 UPDATE_FILES = ['card_painter.py', 'HOW_TO_USE.txt']
@@ -80,7 +80,7 @@ DEFAULT_PALETTE = [p for _, p in BUILTIN_PALETTE]
 DEFAULT_BLANK = [213, 210, 200]
 
 DEFAULT_SETTINGS = {
-    'grid_w': 96, 'grid_h': 64, 'margin': 2,
+    'grid_w': 96, 'grid_h': 64, 'margin': 0,
     'corners': None,            # centers of the 4 corner cells: TL, TR, BL, BR
     'palette_region': None,     # [x0, y0, x1, y1] of the swatch area
     'palette': None,            # list of {rgb, step, x, y, w, h}
@@ -157,45 +157,250 @@ def clean_isolated(idx):
     return out
 
 
-def fit_image(img, tw, th, mode):
+def ciede2000(lab1, lab2):
+    """Perceptual color difference (CIEDE2000), vectorized. Plain Lab distance
+    over-weights lightness and treats all hues alike; this one matches what
+    the eye sees much better, especially for saturated colors and skin."""
+    L1, a1, b1 = lab1[..., 0], lab1[..., 1], lab1[..., 2]
+    L2, a2, b2 = lab2[..., 0], lab2[..., 1], lab2[..., 2]
+    C1 = np.hypot(a1, b1)
+    C2 = np.hypot(a2, b2)
+    Cm = (C1 + C2) / 2
+    G = 0.5 * (1 - np.sqrt(Cm ** 7 / (Cm ** 7 + 25.0 ** 7)))
+    a1p, a2p = (1 + G) * a1, (1 + G) * a2
+    C1p, C2p = np.hypot(a1p, b1), np.hypot(a2p, b2)
+    h1p = np.degrees(np.arctan2(b1, a1p)) % 360
+    h2p = np.degrees(np.arctan2(b2, a2p)) % 360
+    dL = L2 - L1
+    dC = C2p - C1p
+    dh = h2p - h1p
+    dh = np.where(dh > 180, dh - 360, np.where(dh < -180, dh + 360, dh))
+    dh = np.where(C1p * C2p == 0, 0, dh)
+    dH = 2 * np.sqrt(C1p * C2p) * np.sin(np.radians(dh / 2))
+    Lm = (L1 + L2) / 2
+    Cmp = (C1p + C2p) / 2
+    hs = h1p + h2p
+    hm = np.where(np.abs(h1p - h2p) > 180, np.where(hs < 360, (hs + 360) / 2, (hs - 360) / 2), hs / 2)
+    hm = np.where(C1p * C2p == 0, hs, hm)
+    T = (1 - 0.17 * np.cos(np.radians(hm - 30)) + 0.24 * np.cos(np.radians(2 * hm))
+         + 0.32 * np.cos(np.radians(3 * hm + 6)) - 0.20 * np.cos(np.radians(4 * hm - 63)))
+    Sl = 1 + 0.015 * (Lm - 50) ** 2 / np.sqrt(20 + (Lm - 50) ** 2)
+    Sc = 1 + 0.045 * Cmp
+    Sh = 1 + 0.015 * Cmp * T
+    Rt = (-2 * np.sqrt(Cmp ** 7 / (Cmp ** 7 + 25.0 ** 7))
+          * np.sin(np.radians(60 * np.exp(-((hm - 275) / 25) ** 2))))
+    return np.sqrt((dL / Sl) ** 2 + (dC / Sc) ** 2 + (dH / Sh) ** 2 + Rt * (dC / Sc) * (dH / Sh))
+
+
+_LUT_CACHE = {}
+
+
+def palette_lut(pal_rgb):
+    """32x32x32 table: for every color, the closest palette entry (CIEDE2000).
+    Built once per palette (well under a second), then every pixel of a
+    picture is matched by a table lookup - fast even on slow laptops."""
+    key = tuple(tuple(int(v) for v in c) for c in pal_rgb)
+    if key in _LUT_CACHE:
+        return _LUT_CACHE[key]
+    g = (np.arange(32) * 8 + 4).astype(float)
+    grid = np.stack(np.meshgrid(g, g, g, indexing='ij'), -1).reshape(-1, 3)
+    lab = rgb2lab(grid)
+    plab = rgb2lab(np.array(pal_rgb, float))
+    best = np.zeros(len(grid), np.int32)
+    bestd = np.full(len(grid), np.inf)
+    for k in range(len(plab)):
+        d = ciede2000(lab, np.broadcast_to(plab[k], lab.shape))
+        better = d < bestd
+        best[better] = k
+        bestd[better] = d[better]
+    lut = best.reshape(32, 32, 32)
+    if len(_LUT_CACHE) > 8:
+        _LUT_CACHE.clear()
+    _LUT_CACHE[key] = lut
+    return lut
+
+
+def lut_map(rgb, lut):
+    q = (np.asarray(rgb).astype(np.int32) >> 3)
+    return lut[q[..., 0], q[..., 1], q[..., 2]]
+
+
+def match_exact(rgb, pal_rgb):
+    """Closest palette entry (CIEDE2000) for every pixel, computed exactly for
+    each distinct color in the picture (drawings have few, so it is fast)."""
+    a = np.asarray(rgb).astype(np.int32)
+    flat = a.reshape(-1, 3)
+    packed = (flat[:, 0] << 16) | (flat[:, 1] << 8) | flat[:, 2]
+    uniq, inv = np.unique(packed, return_inverse=True)
+    if len(uniq) > 60000:          # photos: fall back to the fast table
+        return lut_map(a, palette_lut(pal_rgb))
+    cols = np.stack([(uniq >> 16) & 255, (uniq >> 8) & 255, uniq & 255], 1).astype(float)
+    lab = rgb2lab(cols)
+    plab = rgb2lab(np.array(pal_rgb, float))
+    best = np.zeros(len(uniq), np.int32)
+    bestd = np.full(len(uniq), np.inf)
+    for k in range(len(plab)):
+        d = ciede2000(lab, np.broadcast_to(plab[k], lab.shape))
+        better = d < bestd
+        best[better] = k
+        bestd[better] = d[better]
+    return best[inv].reshape(a.shape[:-1])
+
+
+def background_mask(arr, tol=18.0):
+    """Pixels of a plain background: the colour along the picture's edge,
+    flooded inward. Returns None if the edge isn't one plain colour."""
+    h, w, _ = arr.shape
+    edge = np.concatenate([arr[0], arr[-1], arr[:, 0], arr[:, -1]]).astype(float)
+    bg = np.median(edge, axis=0)
+    near_edge = np.sqrt(((edge - bg) ** 2).sum(1)) < tol
+    if near_edge.mean() < 0.6:
+        return None, None
+    similar = np.sqrt(((arr.astype(float) - bg) ** 2).sum(2)) < tol
+    mask = np.zeros((h, w), bool)
+    mask[0], mask[-1], mask[:, 0], mask[:, -1] = similar[0], similar[-1], similar[:, 0], similar[:, -1]
+    for _ in range(h + w):
+        grown = _dilate(mask) & similar
+        if (grown == mask).all():
+            break
+        mask = grown
+    return mask, bg
+
+
+def frame_image(img, tw, th, mode):
+    """Cut out the part of the picture that goes on the card.
+    smart: find the subject (ignoring a plain background), keep ALL of it and
+           make it as big as the card allows; fill: crop to fill the card;
+           fit: whole picture with a border."""
     img = img.convert('RGB')
     iw, ih = img.size
+    card = tw / th
+    pad = None
+    if mode == 'smart':
+        small = img.copy()
+        small.thumbnail((200, 200))
+        sa = np.asarray(small)
+        mask, bg = background_mask(sa)
+        if mask is not None and (~mask).any():
+            ys, xs = np.nonzero(~mask)
+            sx, sy = iw / sa.shape[1], ih / sa.shape[0]
+            x0, x1 = xs.min() * sx, (xs.max() + 1) * sx
+            y0, y1 = ys.min() * sy, (ys.max() + 1) * sy
+            mx, my = (x1 - x0) * 0.04, (y1 - y0) * 0.04
+            x0, x1, y0, y1 = x0 - mx, x1 + mx, y0 - my, y1 + my
+            pad = tuple(int(v) for v in bg)
+        else:
+            x0, y0, x1, y1 = 0, 0, iw, ih
+            pad = None
+        bw, bh = x1 - x0, y1 - y0
+        if bw / bh < card:
+            # tall subject on a wide card: keep the top (faces) and trim up to
+            # 22% off the bottom, so the subject is bigger on the card
+            y1 = y0 + max(bw / card, bh * 0.78)
+            bh = y1 - y0
+        if bw / bh > card:
+            nh = bw / card
+            cy = (y0 + y1) / 2
+            y0, y1 = cy - nh / 2, cy + nh / 2
+        else:
+            nw = bh * card
+            cx = (x0 + x1) / 2
+            x0, x1 = cx - nw / 2, cx + nw / 2
+        if pad is None:
+            # no plain background: keep the box inside the picture (crop a little)
+            bw, bh = x1 - x0, y1 - y0
+            if bw > iw or bh > ih:
+                return frame_image(img, tw, th, 'fill')
+            dx = max(0 - x0, 0) - max(x1 - iw, 0)
+            dy = max(0 - y0, 0) - max(y1 - ih, 0)
+            x0, x1, y0, y1 = x0 + dx, x1 + dx, y0 + dy, y1 + dy
+        canvas = Image.new('RGB', (int(round(x1 - x0)), int(round(y1 - y0))), pad or (255, 255, 255))
+        canvas.paste(img, (int(round(-x0)), int(round(-y0))))
+        return canvas
     if mode == 'fill':
-        s = max(tw / iw, th / ih)
-        nw, nh = max(tw, round(iw * s)), max(th, round(ih * s))
-        small = img.resize((nw, nh), Image.LANCZOS, reducing_gap=3.0)
-        left, top = (nw - tw) // 2, (nh - th) // 2
-        return small.crop((left, top, left + tw, top + th))
-    s = min(tw / iw, th / ih)
-    nw, nh = max(1, round(iw * s)), max(1, round(ih * s))
-    small = np.asarray(img.resize((nw, nh), Image.LANCZOS, reducing_gap=3.0))
-    edge = np.concatenate([small[0], small[-1], small[:, 0], small[:, -1]]).mean(0)
-    canvas = Image.new('RGB', (tw, th), tuple(int(v) for v in edge))
-    canvas.paste(Image.fromarray(small), ((tw - nw) // 2, (th - nh) // 2))
+        if iw / ih > card:
+            nw = ih * card
+            return img.crop((int((iw - nw) / 2), 0, int((iw + nw) / 2), ih))
+        nh = iw / card
+        return img.crop((0, int((ih - nh) / 2), iw, int((ih + nh) / 2)))
+    # fit
+    a = np.asarray(img)
+    edge = np.concatenate([a[0], a[-1], a[:, 0], a[:, -1]]).mean(0)
+    if iw / ih > card:
+        W, H = iw, int(round(iw / card))
+    else:
+        W, H = int(round(ih * card)), ih
+    canvas = Image.new('RGB', (W, H), tuple(int(v) for v in edge))
+    canvas.paste(img, ((W - iw) // 2, (H - ih) // 2))
     return canvas
 
 
-def image_to_grid(img, tw, th, pal_rgb, mode='fill', contrast=1.0, saturation=1.0,
-                  dither=False, cleanup=True):
+def fit_image(img, tw, th, mode):
+    return frame_image(img, tw, th, mode).resize((tw, th), Image.LANCZOS, reducing_gap=3.0)
+
+
+def image_to_grid(img, tw, th, pal_rgb, mode='smart', contrast=1.0, saturation=1.0,
+                  dither=False, cleanup=True, blank_rgb=None, crisp=True, outlines=True):
+    """Picture -> grid of palette indexes (-1 = leave the cell blank).
+
+    crisp (for drawings, cartoons, pixel art): each card cell looks at a 4x4
+    patch of the picture, matches every pixel to the palette, and takes the
+    most common color - so flat areas stay flat instead of turning into muddy
+    in-between shades, and thin black outlines win their cell when they
+    cover enough of it. smooth (photos): average each cell, then match.
+    blank_rgb: the empty canvas counts as a free extra "color" (whites and a
+    plain background are simply not painted)."""
     img = img.convert('RGB')
     if contrast != 1.0:
         img = ImageEnhance.Contrast(img).enhance(contrast)
     if saturation != 1.0:
         img = ImageEnhance.Color(img).enhance(saturation)
-    small = fit_image(img, tw, th, mode)
-    lab = rgb2lab(np.asarray(small))
-    pal_lab = rgb2lab(np.asarray(pal_rgb))
-    idx = fs_dither(lab, pal_lab) if dither else nearest(lab, pal_lab)
+    framed = frame_image(img, tw, th, mode)
+    pal = [list(c) for c in pal_rgb]
+    blank_idx = None
+    if blank_rgb is not None:
+        blank_idx = len(pal)
+        pal = pal + [list(blank_rgb)]
+    if not crisp:
+        small = framed.resize((tw, th), Image.LANCZOS, reducing_gap=3.0)
+        if dither:
+            idx = fs_dither(rgb2lab(np.asarray(small)), rgb2lab(np.asarray(pal, float)))
+        else:
+            idx = match_exact(np.asarray(small), pal)
+    else:
+        s = 4
+        big = np.asarray(framed.resize((tw * s, th * s), Image.LANCZOS, reducing_gap=3.0))
+        cls = match_exact(big, pal)
+        K = len(pal)
+        blocks = cls.reshape(th, s, tw, s).transpose(0, 2, 1, 3).reshape(th, tw, s * s)
+        counts = np.zeros((th, tw, K), np.int32)
+        for i in range(s * s):
+            np.add.at(counts, (np.arange(th)[:, None], np.arange(tw)[None, :], blocks[:, :, i]), 1)
+        idx = counts.argmax(2)
+        if outlines:
+            lab_big = rgb2lab(big.reshape(-1, 3)).reshape(th * s, tw * s, 3)
+            dark = (lab_big[..., 0] < 22).reshape(th, s, tw, s).transpose(0, 2, 1, 3).reshape(th, tw, s * s)
+            frac = dark.mean(2)
+            pl = rgb2lab(np.array(pal, float))[:, 0]
+            dark_cls = np.array([k for k in range(K) if pl[k] < 30])
+            if len(dark_cls):
+                dc = counts[:, :, dark_cls]
+                pick = dark_cls[dc.argmax(2)]
+                win = (frac >= 0.3) & (dc.max(2) > 0)
+                idx = np.where(win, pick, idx)
+    idx = idx.astype(int)
     if cleanup:
         idx = clean_isolated(idx)
-    return idx.astype(int)
+    if blank_idx is not None:
+        idx[idx == blank_idx] = -1
+    return idx
 
 
-# --------------------------------------------------------------------------
-# Stroke planning
-# --------------------------------------------------------------------------
 def color_order(idx):
-    counts = np.bincount(idx.ravel())
+    v = idx[idx >= 0]
+    if not v.size:
+        return []
+    counts = np.bincount(v.ravel())
     return [int(k) for k in np.argsort(-counts, kind='stable') if counts[k] > 0]
 
 
@@ -1293,7 +1498,7 @@ class Painter:
                     self.s['palette'][k]['paint'] = [int(v) for v in med]
             classes = refs + [self.s.get('blank_rgb', DEFAULT_BLANK)]
             got = nearest(rgb2lab(obs), rgb2lab(np.array(classes)))
-            wrong = np.argwhere(got != design)
+            wrong = np.argwhere((got != design) & (design >= 0))   # blank cells are left alone
             skipped = 0
             if self.last_cell is not None:
                 lr, lc = self.last_cell
@@ -1316,6 +1521,43 @@ class Painter:
                 by_color.setdefault(int(design[r, c]), set()).add((int(r) + m, int(c) + m))
             self.paint_strokes(runs_from_cells(by_color, order), check_every=10 ** 9)
         return 0
+
+    def learn_all_colors(self, progress=None):
+        """Paint one cell of every palette color along the bottom row(s) of a
+        blank card and read back exactly what each one paints. After this the
+        preview and the color matching use the real paint colors. (Start a
+        new card afterwards.)"""
+        pal = self.s['palette']
+        gw, gh = self.s['grid_w'], self.s['grid_h']
+        self.measure_blank()
+        pending = None
+
+        def read(cell, k):
+            r, c = cell
+            got = self.read_cell(r, c)
+            if rgb_dist(got, self.s.get('blank_rgb', DEFAULT_BLANK)) > 12:
+                pal[k]['paint'] = [int(round(v)) for v in got]
+                pal[k]['learned'] = True
+            else:
+                self.log('  color %d did not show up - keeping its estimate' % (k + 1))
+        for k in range(len(pal)):
+            cell = (gh - 1 - (2 * k) // gw, (2 * k) % gw)     # every other cell, so neighbours never touch
+            self.hud('Learning colors %d / %d   (F8 = stop)' % (k + 1, len(pal)))
+            self.select_color(k)
+            self.stroke(cell[0], cell[1], cell[0], cell[1])
+            if pending is not None:       # read the previous one (the cursor ring sits on the newest)
+                self.park()
+                self.wait(max(0.08, 3 * self.frame))
+                read(*pending)
+            pending = (cell, k)
+            if progress:
+                progress(k + 1, len(pal))
+        if pending is not None:
+            self.park()
+            self.wait(0.3)
+            read(*pending)
+        n = sum(1 for e in pal if e.get('learned'))
+        self.log('Learned the real painted color of %d of %d palette colors.' % (n, len(pal)))
 
     # ---- calibration ----------------------------------------------------------
     def calibrate_canvas(self):
@@ -1541,9 +1783,9 @@ def scan_debug_image(views, found):
 def render_preview(idx, pal_rgb, gw, gh, margin, blank, cell=5):
     full = np.zeros((gh, gw, 3), np.uint8)
     full[:] = blank
-    pal = np.array(pal_rgb, np.uint8)
+    pal = np.array(list(pal_rgb) + [blank], np.uint8)
     h, w = idx.shape
-    full[margin:margin + h, margin:margin + w] = pal[idx]
+    full[margin:margin + h, margin:margin + w] = pal[np.where(idx < 0, len(pal) - 1, idx)]
     big = np.repeat(np.repeat(full, cell, 0), cell, 1)
     if cell >= 4:
         big[::cell, :] = (big[::cell, :] * 0.75).astype(np.uint8)
@@ -1747,10 +1989,10 @@ def main():
             ttk.Button(right, text='Open picture...', command=self.open_image).grid(
                 row=r, column=0, columnspan=2, sticky='ew', pady=(6, 6))
             r += 1
-            self.mode = tk.StringVar(value='fill')
+            self.mode = tk.StringVar(value='smart')
             seg = ttk.Frame(right, style='Card.TFrame')
             seg.grid(row=r, column=0, columnspan=2, sticky='ew')
-            for i, (val, txt) in enumerate((('fill', 'Fill card'), ('fit', 'Fit picture'))):
+            for i, (val, txt) in enumerate((('smart', 'Smart'), ('fill', 'Fill'), ('fit', 'Fit'))):
                 seg.columnconfigure(i, weight=1)
                 ttk.Radiobutton(seg, text=txt, value=val, variable=self.mode, style='Seg.TRadiobutton',
                                 command=self.rebuild).grid(row=0, column=i, sticky='ew', padx=(0 if i == 0 else 2, 0))
@@ -1761,22 +2003,27 @@ def main():
             self.adj = ttk.Frame(right, style='Card.TFrame')
             self.adj.grid(row=r, column=0, columnspan=2, sticky='ew')
             self.adj.columnconfigure(1, weight=1)
-            self.contrast = tk.DoubleVar(value=1.15)
-            self.sat = tk.DoubleVar(value=1.2)
+            self.contrast = tk.DoubleVar(value=1.0)
+            self.sat = tk.DoubleVar(value=1.0)
             for i, (lbl, var) in enumerate((('Contrast', self.contrast), ('Color', self.sat))):
                 ttk.Label(self.adj, text=lbl, style='Muted.TLabel').grid(row=i, column=0, sticky='w', padx=(0, 8))
                 ttk.Scale(self.adj, from_=0.5, to=2.0, variable=var,
                           command=lambda _v: self.rebuild_later()).grid(row=i, column=1, sticky='ew', pady=2)
+            self.photo = tk.BooleanVar(value=False)
+            self.outlines = tk.BooleanVar(value=True)
+            self.useblank = tk.BooleanVar(value=True)
             self.dither = tk.BooleanVar(value=False)
             self.cleanup = tk.BooleanVar(value=True)
-            ttk.Checkbutton(self.adj, text='More shades (dither)', variable=self.dither,
-                            command=self.rebuild).grid(row=2, column=0, columnspan=2, sticky='w', pady=(4, 0))
-            ttk.Checkbutton(self.adj, text='Clean up stray pixels', variable=self.cleanup,
-                            command=self.rebuild).grid(row=3, column=0, columnspan=2, sticky='w')
-            ttk.Label(self.adj, text='Border', style='Muted.TLabel').grid(row=4, column=0, sticky='w', pady=(4, 0))
-            self.margin = tk.IntVar(value=int(self.s.get('margin', 2)))
+            opts = (('Keep black outlines', self.outlines), ('Leave white areas blank', self.useblank),
+                    ('Photo mode (smooth shading)', self.photo), ('Photo: more shades (dither)', self.dither),
+                    ('Clean up stray pixels', self.cleanup))
+            for i, (txt, var) in enumerate(opts):
+                ttk.Checkbutton(self.adj, text=txt, variable=var, command=self.rebuild).grid(
+                    row=2 + i, column=0, columnspan=2, sticky='w', pady=(4 if i == 0 else 0, 0))
+            ttk.Label(self.adj, text='Border', style='Muted.TLabel').grid(row=8, column=0, sticky='w', pady=(4, 0))
+            self.margin = tk.IntVar(value=int(self.s.get('margin', 0)))
             ttk.Spinbox(self.adj, from_=0, to=6, width=4, textvariable=self.margin,
-                        command=self.rebuild).grid(row=4, column=1, sticky='w', pady=(4, 0))
+                        command=self.rebuild).grid(row=8, column=1, sticky='w', pady=(4, 0))
             self.adj.grid_remove()
             r += 1
 
@@ -1787,6 +2034,9 @@ def main():
             self.btn_can.grid(row=r, column=0, sticky='ew', pady=(6, 0), padx=(0, 3))
             self.btn_pal = ttk.Button(right, text='Palette', command=self.cal_palette)
             self.btn_pal.grid(row=r, column=1, sticky='ew', pady=(6, 0), padx=(3, 0))
+            r += 1
+            self.btn_learn = ttk.Button(right, text='Learn exact colors', command=self.learn_colors)
+            self.btn_learn.grid(row=r, column=0, columnspan=2, sticky='ew', pady=(6, 0))
             r += 1
             ttk.Button(right, text='Check setup', style='Link.TButton', command=self.show_cal).grid(
                 row=r, column=0, sticky='w', pady=(4, 0))
@@ -1887,6 +2137,10 @@ def main():
                                     style='ChipOk.TLabel' if pal else 'Chip.TLabel')
             self.btn_can.configure(text='\u2713 Canvas' if can else 'Canvas')
             self.btn_pal.configure(text='\u2713 Palette' if pal else 'Palette')
+            nl = sum(1 for e in (self.s.get('palette') or []) if e.get('learned'))
+            tot = len(self.s.get('palette') or [])
+            self.btn_learn.configure(text=('\u2713 Exact colors (%d/%d)' % (nl, tot)) if tot and nl == tot
+                                     else ('Learn exact colors (%d/%d known)' % (nl, tot) if tot else 'Learn exact colors'))
             resumable = self.strokes and 0 < self.done_n < len(self.strokes)
             self.paint_btn.configure(text='Resume' if resumable else 'Paint')
             if resumable:
@@ -2022,7 +2276,9 @@ def main():
             gw, gh = self.s['grid_w'], self.s['grid_h']
             self.design = image_to_grid(self.src, gw - 2 * m, gh - 2 * m, self.palette_rgb(), self.mode.get(),
                                         self.contrast.get(), self.sat.get(), self.dither.get(),
-                                        self.cleanup.get())
+                                        self.cleanup.get(),
+                                        blank_rgb=self.s.get('blank_rgb', DEFAULT_BLANK) if self.useblank.get() else None,
+                                        crisp=not self.photo.get(), outlines=self.outlines.get())
             self.strokes = plan_strokes(self.design, offset=m)
             self._built_with = tuple(map(tuple, self.palette_rgb()))
             self.done_n = 0
@@ -2043,7 +2299,7 @@ def main():
             frame = float(self.s.get('frame_auto', SPEED_PRESETS['auto'])) if mode == 'auto' \
                 else SPEED_PRESETS.get(mode, SPEED_PRESETS['auto'])
             secs = estimate_seconds(self.strokes, frame)
-            n_col = len(np.unique(self.design))
+            n_col = len(np.unique(self.design[self.design >= 0]))
             self.info.configure(text='%d colors  \u00b7  %d strokes  \u00b7  about %d min %02d s' %
                                 (n_col, len(self.strokes), secs // 60, secs % 60))
 
@@ -2067,6 +2323,23 @@ def main():
                     sheet.save(os.path.join(APP_DIR, 'palette_scan.png'))
                     self.q.put(('image', sheet))
             self.run_job('Palette setup', job)
+
+        def learn_colors(self):
+            if not (self.s.get('corners') and self.s.get('palette')):
+                messagebox.showinfo('Card Painter', 'Set up the canvas and the palette first.')
+                return
+            if not messagebox.askokcancel('Learn exact colors',
+                                          'Use a BLANK card. Card Painter paints one small dot of every '
+                                          'color along the bottom of the card and reads back the real '
+                                          'color (about a minute).\n\nAfterwards start a NEW card before '
+                                          'painting your picture.'):
+                return
+
+            def job(p):
+                p.ensure_roblox()
+                p.learn_all_colors(progress=lambda n, t: self.q.put(('progress', (n, t))))
+                self.q.put(('status', 'Colors learned - start a new card, then Paint.'))
+            self.run_job('Learning colors', job)
 
         def show_cal(self):
             if not IS_WIN:

@@ -21,6 +21,8 @@ EVERY TIME
  5. Calibration and painting happen by themselves. PUT THE PHONE DOWN.
     To stop: press VOLUME DOWN or touch the screen. You can resume.
  6. Check Downloads/CardPainter/preview.png to see the plan before painting.
+    The first time, say yes to "Learn the exact paint colors" (on a blank
+    card), then start a new card - colors will match much better.
  7. When it says DONE, press the game's DONE button yourself.
 
 It updates itself every time you run cardpaint.

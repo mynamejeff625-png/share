@@ -10,15 +10,23 @@ Before you begin
   * Move the Card Painter window off the canvas and the palette.
 
 1. PICTURE
-  Open picture... (or click the preview). Fill card = crop to the card
-  shape, Fit picture = whole picture with a border. "Adjust" has
-  contrast, color, dither (more shades) and clean-up options.
+  Open picture... (or click the preview).
+  Smart (default) = finds the subject, ignores a plain background, keeps
+  all of it and makes it as big as possible. Fill = crop to fill the card.
+  Fit = whole picture with a border.
+  "Adjust": Keep black outlines, Leave white areas blank (white and plain
+  backgrounds are not painted - faster and cleaner), Photo mode (for real
+  photos: smooth shading, optional dither), contrast and color.
 
 2. SETUP (once - redo only if you resize Roblox or change zoom)
   Canvas: hover the CENTER of each corner cell of the canvas
     (top-left, top-right, bottom-left, bottom-right), press F6 each time.
   Palette: hover ANY color tile in the palette list, press F6.
     Hands off - it scrolls the list and finds all 31 colors.
+  Learn exact colors (once, on a blank card, about a minute): paints one
+    dot of every color along the bottom and reads the real paint color.
+    The preview and the color matching then use the true colors.
+    Start a NEW card afterwards.
   Check setup: pink dots should sit in the middle of every tile.
 
 3. PAINT

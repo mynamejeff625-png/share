@@ -395,11 +395,13 @@ def pick_image(arg):
 
 
 def build_design(path, s, opts):
-    m = int(s.get('margin', 2))
+    m = int(s.get('margin', 0))
     pal = [e.get('paint', e['rgb']) for e in s['palette']] if s.get('palette') else cp.DEFAULT_PALETTE
     img = Image.open(path)
     design = cp.image_to_grid(img, s['grid_w'] - 2 * m, s['grid_h'] - 2 * m, pal, opts['mode'],
-                              opts['contrast'], opts['saturation'], opts['dither'], True)
+                              opts['contrast'], opts['saturation'], opts['dither'], True,
+                              blank_rgb=s.get('blank_rgb', cp.DEFAULT_BLANK), crisp=not opts['photo'],
+                              outlines=True)
     strokes = cp.plan_strokes(design, offset=m)
     preview = cp.render_preview(design, pal, s['grid_w'], s['grid_h'], m,
                                 s.get('blank_rgb', cp.DEFAULT_BLANK), cell=8)
@@ -443,13 +445,15 @@ def main():
         path = pick_image(args[0] if args else None)
         if not path:
             return
-        opts = {'mode': 'fill', 'contrast': 1.15, 'saturation': 1.2, 'dither': False}
+        opts = {'mode': 'smart', 'contrast': 1.0, 'saturation': 1.0, 'dither': False, 'photo': False}
         if ask('Options? Enter = normal, o = change: ').lower().startswith('o'):
-            opts['mode'] = 'fit' if ask('Fill card (f) or fit whole image (w)? [f]: ', 'f').lower().startswith('w') \
-                else 'fill'
-            opts['contrast'] = float(ask('Contrast 0.5-2.0 [1.15]: ', '1.15'))
-            opts['saturation'] = float(ask('Saturation 0.5-2.0 [1.2]: ', '1.2'))
-            opts['dither'] = ask('Dither for more shades? y/n [n]: ', 'n').lower().startswith('y')
+            v = ask('Framing: smart (s), fill card (f) or fit whole picture (w)? [s]: ', 's').lower()
+            opts['mode'] = {'f': 'fill', 'w': 'fit'}.get(v[:1], 'smart')
+            opts['photo'] = ask('Is it a photo (smooth shading)? y/n [n]: ', 'n').lower().startswith('y')
+            opts['contrast'] = float(ask('Contrast 0.5-2.0 [1.0]: ', '1.0'))
+            opts['saturation'] = float(ask('Color 0.5-2.0 [1.0]: ', '1.0'))
+            if opts['photo']:
+                opts['dither'] = ask('Dither for more shades? y/n [n]: ', 'n').lower().startswith('y')
             v = ask('Speed: auto, safe or turbo [auto]: ', 'auto').lower()
             s['speed_mode'] = v if v in cp.SPEED_PRESETS else 'auto'
             painter.mode = s['speed_mode']
@@ -479,12 +483,26 @@ with the brush tool and the smallest brush size chosen.''')
             say('Saved pictures to check: %s and %s' % (save_out(calimg, 'calibration.png'),
                                                      save_out(sheet, 'palette_scan.png') if sheet else '-'))
             cp.save_settings(s)
+        if s.get('palette') and not all(e.get('learned') for e in s['palette']):
+            if ask('Learn the exact paint colors now? It paints a row of test dots on this blank card '
+                   '(about 2 min), then you start a new card. Recommended once. y/N: ', 'n').lower().startswith('y'):
+                io.keep_screen_on(True)
+                io.show_roblox()
+                time.sleep(3)
+                painter.start_watch()
+                try:
+                    painter.learn_all_colors()
+                finally:
+                    painter.stop_watch()
+                    io.show_termux()
+                cp.save_settings(s)
+                ask('Done. In Roblox start a NEW blank card, then press Enter ...')
 
         design, strokes, preview = build_design(path, s, opts)
         p = save_out(preview, 'preview.png')
         secs = cp.estimate_seconds(strokes, painter.frame) + len(strokes) * 0.25   # android input overhead
         say('\nPreview saved: %s  (open it in Gallery)' % p)
-        say('%d colors, %d strokes, about %d min.' % (len(np.unique(design)), len(strokes), secs // 60 + 1))
+        say('%d colors, %d strokes, about %d min.' % (len(np.unique(design[design >= 0])), len(strokes), secs // 60 + 1))
         if not ask('Paint it? y/N: ', 'n').lower().startswith('y'):
             return
         start = 0
