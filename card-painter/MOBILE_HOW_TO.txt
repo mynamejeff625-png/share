@@ -12,8 +12,10 @@ ONE-TIME SETUP
 EVERY TIME
  1. Be on Wi-Fi. Settings > Developer options > turn ON "Wireless debugging".
  2. Put the picture you want in Downloads.
- 3. In Roblox: open Make Cards, start a BLANK card, choose the brush and
-    the smallest brush size.
+ 3. In Roblox: open Make Cards, start a BLANK card (normal or FULL ART -
+    full art gives a picture twice as big), choose the brush and the
+    smallest brush size. Turning on the game's grid button helps setup.
+    It asks "Card type" each run: Enter keeps the last one.
  4. Open Termux, type:  cardpaint   and follow the questions.
     The first time it asks you to pair: in Wireless debugging tap
     "Pair device with pairing code", open Termux in split screen, and type

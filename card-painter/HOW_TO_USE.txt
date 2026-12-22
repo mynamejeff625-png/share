@@ -19,8 +19,21 @@ Before you begin
   photos: smooth shading, optional dither), contrast and color.
 
 2. SETUP (once - redo only if you resize Roblox or change zoom)
-  Canvas: hover the CENTER of each corner cell of the canvas
-    (top-left, top-right, bottom-left, bottom-right), press F6 each time.
+  Card type: "Normal card" (96 x 64 tiles) or "Full art" (the whole card
+    face, 96 x 136 tiles - about twice the picture). Each type remembers
+    its own canvas setup, so you can switch back and forth.
+  Canvas:
+    FULL ART - open a BLANK full-art card and press Canvas. Hands off:
+      it finds the gold frame by itself (no hovering). Tip: turn ON the
+      game's grid button first - then it also counts the tiles exactly.
+      A normal card set to Full art (or the other way) is noticed and the
+      type switches by itself.
+    NORMAL - hover the CENTER of each corner cell of the canvas
+      (top-left, top-right, bottom-left, bottom-right), press F6 each time.
+      With the game's grid button on, it counts the tiles too.
+  Full-art cards have a rainbow background and icons on top (energy bolt,
+    name bar, stars, rounded corners). Card Painter measures the blank card
+    before painting and skips the cells under the icons when checking.
   Palette: hover ANY color tile in the palette list, press F6.
     Hands off - it scrolls the list and finds all 31 colors.
   Learn exact colors (once, on a blank card, about a minute): paints one

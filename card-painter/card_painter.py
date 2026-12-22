@@ -27,7 +27,7 @@ import traceback
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance
 
-VERSION = '1.6.0'
+VERSION = '1.7.0'
 # New versions are published here; START.bat checks it every time you launch.
 UPDATE_BASE = 'https://raw.githubusercontent.com/mynamejeff625-png/share/main/card-painter/'
 UPDATE_FILES = ['card_painter.py', 'HOW_TO_USE.txt']
@@ -79,7 +79,15 @@ BUILTIN_PALETTE = [
 DEFAULT_PALETTE = [p for _, p in BUILTIN_PALETTE]
 DEFAULT_BLANK = [213, 210, 200]
 
+# Card types: tiles across x down. Full-art cards paint the whole card face.
+CARD_GRIDS = {'normal': (96, 64), 'full': (96, 136)}
+CARD_NAMES = {'normal': 'Normal', 'full': 'Full art'}
+# calibration that belongs to one card type (kept separately for each type)
+CARD_KEYS = ('corners', 'grid_w', 'grid_h', 'blank_rgb', 'blank_grid', 'blocked')
+
 DEFAULT_SETTINGS = {
+    'card': 'normal',
+    'cards': {},
     'grid_w': 96, 'grid_h': 64, 'margin': 0,
     'corners': None,            # centers of the 4 corner cells: TL, TR, BL, BR
     'palette_region': None,     # [x0, y0, x1, y1] of the swatch area
@@ -676,6 +684,228 @@ def detect_canvas(shot, gw=96, gh=64):
     if used < 40:
         raise PaintError('found the canvas but could not line up its tiles (only %d tiles matched)' % used)
     return corners, used
+
+
+def _gold_mask(shot):
+    a = shot.astype(np.int16)
+    return (a[..., 0] > 165) & (a[..., 1] > 120) & (a[..., 2] < 110) & (a[..., 0] - a[..., 2] > 90)
+
+
+def _robust_line(t, v, tol=1.5):
+    """Fit v = k0*t + k1 ignoring outliers (icons sitting on the edge)."""
+    t = np.asarray(t, float)
+    v = np.asarray(v, float)
+    keep = np.ones(len(t), bool)
+    for _ in range(8):
+        k = np.polyfit(t[keep], v[keep], 1)
+        res = np.abs(np.polyval(k, t) - v)
+        new = res <= max(tol, 2.5 * np.median(res[keep]))
+        if (new == keep).all():
+            break
+        keep = new
+    return k, float(keep.mean())
+
+
+def detect_card_frame(shot, center=None):
+    """Find a FULL-ART card: the light painting area inside the gold card frame,
+    around the middle of the screen. Returns (quad, quality) where quad is the
+    outer edge of the tile area (TL, TR, BL, BR) - the thin dark line just
+    inside the gold."""
+    h, w = shot.shape[:2]
+    cx, cy = center if center else (w // 2, h // 2)
+    gold = _gold_mask(shot)
+    gray = shot.astype(np.int32).sum(-1)
+
+    def to_gold(line, start, step):
+        i, run, n = start, 0, len(line)
+        while 0 <= i < n:
+            if line[i]:
+                run += 1
+                if run >= 3:
+                    return i - 3 * step          # last pixel before the gold
+            else:
+                run = 0
+            i += step
+        return None
+
+    def edge(line_gold, line_gray, start, step):
+        e = to_gold(line_gold, start, step)
+        if e is None or abs(e - start) < 30:
+            return None
+        lo, hi = sorted((e + 2 * step, e - 8 * step))
+        lo = max(lo, 0)
+        seg = line_gray[lo:hi + 1]
+        if not len(seg):
+            return None
+        j = int(np.argmin(seg))
+        inside = line_gray[min(start, e):max(start, e)]
+        ref = np.median(inside)
+        if seg[j] > 0.6 * ref:
+            return None                          # no dark outline there
+        # middle of the dark line (it is a few pixels wide)
+        thr = seg[j] + 0.35 * (ref - seg[j])
+        a = b = j
+        while a > 0 and seg[a - 1] < thr:
+            a -= 1
+        while b < len(seg) - 1 and seg[b + 1] < thr:
+            b += 1
+        wts = np.clip(thr - seg[a:b + 1], 0, None) + 1e-6
+        return lo + float((np.arange(a, b + 1) * wts).sum() / wts.sum())
+
+    top = to_gold(gold[:, cx], cy, -1)
+    bot = to_gold(gold[:, cx], cy, 1)
+    lef = to_gold(gold[cy], cx, -1)
+    rig = to_gold(gold[cy], cx, 1)
+    if None in (top, bot, lef, rig) or bot - top < 120 or rig - lef < 80:
+        raise PaintError('no gold card frame around the middle of the screen')
+    H, W = bot - top, rig - lef
+    rows = np.linspace(top + 0.1 * H, bot - 0.1 * H, 70).astype(int)
+    cols = np.linspace(lef + 0.1 * W, rig - 0.1 * W, 50).astype(int)
+    sides = [[(y, edge(gold[y], gray[y], cx, -1)) for y in rows],
+             [(y, edge(gold[y], gray[y], cx, 1)) for y in rows],
+             [(x, edge(gold[:, x], gray[:, x], cy, -1)) for x in cols],
+             [(x, edge(gold[:, x], gray[:, x], cy, 1)) for x in cols]]
+    fits = []
+    for pts in sides:
+        pts = [p for p in pts if p[1] is not None]
+        if len(pts) < 10:
+            raise PaintError('could not trace the edges of the card')
+        fits.append(_robust_line([p[0] for p in pts], [p[1] for p in pts]))
+    (kl, ql), (kr, qr), (kt, qt), (kb, qb) = fits
+
+    def meet(kv, kh):            # x = a*y + b   and   y = c*x + d
+        a, b = kv
+        c, d = kh
+        y = (c * b + d) / (1 - a * c)
+        return a * y + b, y
+    quad = [meet(kl, kt), meet(kr, kt), meet(kl, kb), meet(kr, kb)]
+    return [[float(x), float(y)] for x, y in quad], min(ql, qr, qt, qb)
+
+
+def _quad_profile(gray, hm, axis, f, n):
+    t = (np.arange(n) + 0.5) / n
+    uv = np.stack([t, np.full(n, f)], 1) if axis == 0 else np.stack([np.full(n, f), t], 1)
+    p = np.c_[uv, np.ones(n)] @ hm.T
+    x, y = p[:, 0] / p[:, 2], p[:, 1] / p[:, 2]
+    acc = 0
+    for d in (-1.0, 0.0, 1.0):
+        xx = np.clip(x + (d if axis == 1 else 0), 0, gray.shape[1] - 1.001)
+        yy = np.clip(y + (d if axis == 0 else 0), 0, gray.shape[0] - 1.001)
+        x0, y0 = xx.astype(int), yy.astype(int)
+        fx, fy = xx - x0, yy - y0
+        acc = acc + (gray[y0, x0] * (1 - fx) * (1 - fy) + gray[y0, x0 + 1] * fx * (1 - fy) +
+                     gray[y0 + 1, x0] * (1 - fx) * fy + gray[y0 + 1, x0 + 1] * fx * fy)
+    return t, acc / 3
+
+
+def measure_cycles(gray, quad, lo=20, hi=260):
+    """How many tile widths fit across and down the quad, found from the
+    repeating pattern of tile gaps (works when Make Cards' grid button is on).
+    Works in card space, so the perspective tilt does not matter.
+    Returns [(cycles_across, strength), (cycles_down, strength)]."""
+    hm = fit_h([(0, 0), (1, 0), (0, 1), (1, 1)], quad)
+    out = []
+    for axis in (0, 1):
+        n = 4096
+        profs = []
+        for f in (0.3, 0.45, 0.55, 0.7):
+            t, v = _quad_profile(gray, hm, axis, f, n)
+            v = v - np.convolve(v, np.ones(65) / 65, 'same')
+            profs.append(v)
+        cut = slice(80, n - 80)
+        tt = t[cut]
+        win = np.hanning(len(tt))
+        best = (0.0, 0.0)
+        spec = []
+        for fr in np.arange(lo, hi, 0.5):
+            e = np.exp(-2j * np.pi * fr * tt) * win
+            a = float(np.median([abs((pv[cut] * e).sum()) for pv in profs]))
+            spec.append(a)
+            if a > best[0]:
+                best = (a, fr)
+        fine = best
+        for fr in np.arange(best[1] - 0.6, best[1] + 0.6, 0.02):
+            e = np.exp(-2j * np.pi * fr * tt) * win
+            a = float(np.median([abs((pv[cut] * e).sum()) for pv in profs]))
+            if a > fine[0]:
+                fine = (a, fr)
+        strength = fine[0] / (np.median(spec) + 1e-9)
+        out.append((float(fine[1]), float(strength)))
+    return out
+
+
+def corners_from_quad(quad, gw, gh):
+    """Centers of the 4 corner cells from the outer edge of the tile area."""
+    hm = fit_h([(0, 0), (gw, 0), (0, gh), (gw, gh)], quad)
+    return [list(map(float, apply_h(hm, u, v))) for u, v in
+            ((0.5, 0.5), (gw - 0.5, 0.5), (0.5, gh - 0.5), (gw - 0.5, gh - 0.5))]
+
+
+def detect_full_art(shot, log=print):
+    """Full-art card found with no help. Returns (corners, gw, gh, note)."""
+    quad, quality = detect_card_frame(shot)
+    gray = shot.astype(float).mean(2)
+    # the inside of a blank full-art card is light and soft-colored
+    hm = fit_h([(0, 0), (1, 0), (0, 1), (1, 1)], quad)
+    uu, vv = np.meshgrid(np.linspace(0.08, 0.92, 24), np.linspace(0.08, 0.92, 34))
+    pts = np.c_[uu.ravel(), vv.ravel(), np.ones(uu.size)] @ hm.T
+    xs = np.clip((pts[:, 0] / pts[:, 2]).astype(int), 0, shot.shape[1] - 1)
+    ys = np.clip((pts[:, 1] / pts[:, 2]).astype(int), 0, shot.shape[0] - 1)
+    px = shot[ys, xs].astype(int)
+    light = ((px.min(1) > 120) & (px.max(1) - px.min(1) < 80)).mean()
+    wpx = np.hypot(quad[1][0] - quad[0][0], quad[1][1] - quad[0][1])
+    hpx = np.hypot(quad[2][0] - quad[0][0], quad[2][1] - quad[0][1])
+    if hpx / max(wpx, 1) < 1.15:
+        raise PaintError('the card in the middle is not a full-art card')
+    if light < 0.6:
+        raise PaintError('the full-art card does not look blank (open a blank card)')
+    gw, gh = CARD_GRIDS['full']
+    (cw, sw), (ch, sh) = measure_cycles(gray, quad)
+    note = 'grid %dx%d (standard full-art size)' % (gw, gh)
+    if sw > 15 and sh > 15:
+        mw, mh = int(round(cw)), int(round(ch))
+        if abs(cw - mw) < 0.35 and abs(ch - mh) < 0.35 and \
+                abs(mw - gw) <= 0.15 * gw and abs(mh - gh) <= 0.15 * gh:
+            gw, gh = mw, mh
+            note = 'grid %dx%d (counted from the grid lines)' % (gw, gh)
+    corners = corners_from_quad(quad, gw, gh)
+    refined, used = refine_corners(gray, corners, gw, gh)
+    if used >= 40:
+        moved = max(np.hypot(a[0] - b[0], a[1] - b[1]) for a, b in zip(corners, refined))
+        if moved < 0.6 * wpx / gw:
+            corners = refined
+            note += ', lined up on %d tiles' % used
+    return corners, gw, gh, note
+
+
+def measure_grid_between(gray, corners):
+    """Grid size from 4 hovered corner-cell CENTERS, if the grid lines show."""
+    (cw, sw), (ch, sh) = measure_cycles(gray, corners, lo=10, hi=260)
+    if sw > 15 and sh > 15:
+        mw, mh = int(round(cw)), int(round(ch))
+        if abs(cw - mw) < 0.35 and abs(ch - mh) < 0.35:
+            return mw + 1, mh + 1
+    return None
+
+
+def auto_find_canvas(shot, s, log=print):
+    """No-help canvas setup used by the phone version: a full-art card first,
+    then a normal card. Updates the settings (card type, grid, corners)."""
+    try:
+        corners, gw, gh, note = detect_full_art(shot)
+        use_card(s, 'full')
+        log('Full-art card found: %s.' % note)
+    except PaintError as e:
+        log('Not a full-art card (%s) - looking for a normal card.' % e)
+        use_card(s, 'normal')
+        gw, gh = CARD_GRIDS['normal']
+        corners, used = detect_canvas(shot, gw, gh)
+        log('Normal card found (%d tiles lined up).' % used)
+    s['corners'] = [list(map(float, c)) for c in corners]
+    s['grid_w'], s['grid_h'] = int(gw), int(gh)
+    s['blank_grid'] = None
+    s['blocked'] = []
+    return CanvasMap(s['corners'], gw, gh)
 
 
 def auto_palette_region(shot, canvas):
@@ -1393,10 +1623,43 @@ class Painter:
         pal = [e.get('paint', e['rgb']) for e in self.s['palette']]
         return pal + [self.s.get('blank_rgb', DEFAULT_BLANK)]
 
+    def blocked_mask(self):
+        gw, gh = self.s['grid_w'], self.s['grid_h']
+        m = np.zeros((gh, gw), bool)
+        for r, c in self.s.get('blocked') or []:
+            if 0 <= r < gh and 0 <= c < gw:
+                m[r, c] = True
+        return m
+
+    def blank_map(self):
+        """Blank color of every cell. Full-art cards have a soft rainbow
+        background, so the blank color changes across the card."""
+        gw, gh = self.s['grid_w'], self.s['grid_h']
+        bg = self.s.get('blank_grid')
+        if bg:
+            small = Image.fromarray(np.clip(np.array(bg, float), 0, 255).astype(np.uint8))
+            return np.asarray(small.resize((gw, gh), Image.BILINEAR)).astype(float)
+        return np.tile(np.array(self.s.get('blank_rgb', DEFAULT_BLANK), float), (gh, gw, 1))
+
+    def classify(self, vals, rr, cc, pal=None):
+        """Which palette color each sampled cell shows (-1 = still blank)."""
+        if pal is None:
+            pal = [e.get('paint', e['rgb']) for e in self.s['palette']]
+        vals = np.asarray(vals, float).reshape(-1, 3)
+        lab = rgb2lab(vals)
+        pl = rgb2lab(np.array(pal, float))
+        d = ((lab[:, None, :] - pl[None]) ** 2).sum(-1)
+        k = d.argmin(1)
+        bl = rgb2lab(self.blank_map()[np.asarray(rr), np.asarray(cc)].reshape(-1, 3))
+        db = ((lab - bl) ** 2).sum(-1)
+        return np.where(db < d[np.arange(len(k)), k], -1, k)
+
     def verify_batch(self, k, batch):
         """Look at the strokes just painted: repaint any missed cells right away,
         and tune the speed - slower if the game missed some, faster if not."""
         cells = sorted(set(c for st in batch for c in stroke_cells(st)))
+        blocked = self.blocked_mask()
+        cells = [c for c in cells if not blocked[c[0], c[1]]]     # under the card's icons
         if self.last_cell is not None:     # the cursor ring can hide the last cell
             lr, lc = self.last_cell
             cells = [c for c in cells if abs(c[0] - lr) > 1 or abs(c[1] - lc) > 1]
@@ -1416,7 +1679,7 @@ class Painter:
             if near.mean() > 0.6 and rgb_dist(med, blank) > 18:
                 e['paint'] = [int(round(v)) for v in med]
                 e['learned'] = True
-        got = nearest(rgb2lab(vals), rgb2lab(np.array(self.refs(), float)))
+        got = self.classify(vals, rr, cc)
         miss = [cells[i] for i in np.nonzero(got != k)[0]]
         frac = len(miss) / len(cells)
         if self.mode == 'auto':
@@ -1473,11 +1736,42 @@ class Painter:
         return np.median(np.stack(stack, 0), axis=0)
 
     def measure_blank(self):
+        """Look at the blank card: its color in every cell (full-art cards have
+        a soft rainbow background with sparkles) and which cells are covered by
+        the card's own icons (energy bolt, stars, rounded corners) - those
+        cells can't be checked, so they are skipped when checking."""
         self.park()
-        self.wait(0.2)
-        obs = self.sample_cells(grab())
+        looks = []
+        for _ in range(3):           # sparkles move: take the median of 3 looks
+            self.wait(0.25)
+            looks.append(self.sample_cells(grab()))
+        obs = np.median(np.stack(looks), axis=0)
+        gh, gw = obs.shape[:2]
         self.s['blank_rgb'] = [int(v) for v in np.median(obs.reshape(-1, 3), axis=0)]
-        self.log('Blank canvas color measured: %s' % self.s['blank_rgb'])
+        f = 4
+        small = Image.fromarray(np.clip(obs, 0, 255).astype(np.uint8)).resize(
+            (max(2, gw // f), max(2, gh // f)), Image.BOX)
+        # smooth background estimate that ignores the icons
+        med = np.asarray(Image.fromarray(np.clip(obs, 0, 255).astype(np.uint8)).resize(
+            (max(2, gw // 8), max(2, gh // 8)), Image.BOX).resize((gw, gh), Image.BILINEAR)).astype(float)
+        smooth_bg = np.median(np.stack([med, np.tile(np.array(self.s['blank_rgb'], float), (gh, gw, 1))]), 0)
+        dev = np.abs(obs - smooth_bg).max(2)
+        blocked = dev > 45
+        if blocked.mean() > 0.12:     # not a blank card (or something is covering it)
+            self.log('The card does not look blank (%d%% of cells differ) - not marking icons.' %
+                     int(100 * blocked.mean()))
+            blocked[:] = False
+        else:
+            # background map without the icons
+            fill = obs.copy()
+            fill[blocked] = smooth_bg[blocked]
+            small = Image.fromarray(np.clip(fill, 0, 255).astype(np.uint8)).resize(
+                (max(2, gw // f), max(2, gh // f)), Image.BOX)
+        self.s['blank_grid'] = np.asarray(small).astype(int).tolist()
+        self.s['blocked'] = [[int(r), int(c)] for r, c in np.argwhere(blocked)]
+        spread = float(np.abs(obs - np.array(self.s['blank_rgb'])).max(2)[~blocked].mean()) if (~blocked).any() else 0
+        self.log('Blank card measured: %s%s, %d cells under icons/frame skipped when checking.' %
+                 (self.s['blank_rgb'], ' (rainbow background)' if spread > 6 else '', int(blocked.sum())))
 
     def check_and_fix(self, design, passes=3):
         m = int(self.s['margin'])
@@ -1496,9 +1790,10 @@ class Painter:
                         all(rgb_dist(med, pal[j]) > 25 for j in range(len(pal)) if j != k):
                     refs[k] = [float(v) for v in med]
                     self.s['palette'][k]['paint'] = [int(v) for v in med]
-            classes = refs + [self.s.get('blank_rgb', DEFAULT_BLANK)]
-            got = nearest(rgb2lab(obs), rgb2lab(np.array(classes)))
-            wrong = np.argwhere((got != design) & (design >= 0))   # blank cells are left alone
+            rr, cc = np.mgrid[m:m + h, m:m + w]
+            got = self.classify(obs.reshape(-1, 3), rr.ravel(), cc.ravel(), refs).reshape(h, w)
+            ok_cells = ~self.blocked_mask()[m:m + h, m:m + w]
+            wrong = np.argwhere((got != design) & (design >= 0) & ok_cells)   # blank cells are left alone
             skipped = 0
             if self.last_cell is not None:
                 lr, lc = self.last_cell
@@ -1530,18 +1825,23 @@ class Painter:
         pal = self.s['palette']
         gw, gh = self.s['grid_w'], self.s['grid_h']
         self.measure_blank()
+        blocked = _dilate(self.blocked_mask())
+        blank = self.blank_map()
+        spots = [(r, c) for r in range(gh - 1, -1, -2) for c in range(1, gw - 1, 2) if not blocked[r, c]]
+        if len(spots) < len(pal):
+            raise PaintError('not enough free space on the card to test the colors')
         pending = None
 
         def read(cell, k):
             r, c = cell
             got = self.read_cell(r, c)
-            if rgb_dist(got, self.s.get('blank_rgb', DEFAULT_BLANK)) > 12:
+            if rgb_dist(got, blank[r, c]) > 12:
                 pal[k]['paint'] = [int(round(v)) for v in got]
                 pal[k]['learned'] = True
             else:
                 self.log('  color %d did not show up - keeping its estimate' % (k + 1))
         for k in range(len(pal)):
-            cell = (gh - 1 - (2 * k) // gw, (2 * k) % gw)     # every other cell, so neighbours never touch
+            cell = spots[k]        # every other cell, so neighbours never touch
             self.hud('Learning colors %d / %d   (F8 = stop)' % (k + 1, len(pal)))
             self.select_color(k)
             self.stroke(cell[0], cell[1], cell[0], cell[1])
@@ -1560,7 +1860,36 @@ class Painter:
         self.log('Learned the real painted color of %d of %d palette colors.' % (n, len(pal)))
 
     # ---- calibration ----------------------------------------------------------
+    def set_canvas(self, corners, gw, gh):
+        self.s['corners'] = [list(map(float, c)) for c in corners]
+        self.s['grid_w'], self.s['grid_h'] = int(gw), int(gh)
+        self.s['blank_grid'] = None
+        self.s['blocked'] = []
+        self.canvas = CanvasMap(self.s['corners'], gw, gh)
+
+    def try_full_art(self, shot):
+        """Look for a blank full-art card. True if found and set up."""
+        try:
+            corners, gw, gh, note = detect_full_art(shot)
+        except PaintError as e:
+            self.log('Full-art check: %s' % e)
+            return False
+        use_card(self.s, 'full')
+        self.set_canvas(corners, gw, gh)
+        self.log('Full-art card found: %s.' % note)
+        return True
+
     def calibrate_canvas(self):
+        kind = self.s.get('card', 'normal')
+        self.hud('Looking for the card...   Hands off the mouse.   F8 = cancel')
+        self.wait(0.3)
+        shot = grab()
+        if self.try_full_art(shot):
+            if kind != 'full':
+                self.log('This is a FULL-ART card - switched to Full art.')
+            return
+        if kind == 'full':
+            self.log('Could not find the full-art card by itself - hover its corners instead.')
         names = ['TOP-LEFT', 'TOP-RIGHT', 'BOTTOM-LEFT', 'BOTTOM-RIGHT']
         pts = []
         for nm in names:
@@ -1568,16 +1897,21 @@ class Painter:
             self.wait_key(VK_F6)
             pts.append(self.io.cursor())
             self.log('%s corner: %s' % (nm, pts[-1]))
-        gw, gh = self.s['grid_w'], self.s['grid_h']
-        s = (rgb_dist(pts[0], pts[1]) / (gw - 1) + rgb_dist(pts[2], pts[3]) / (gw - 1)) / 2
-        if s < 3:
+        gw, gh = CARD_GRIDS[kind]
+        if rgb_dist(pts[0], pts[1]) < 3 * (gw - 1):
             raise PaintError('the corners are too close together - hover the four outer corner cells')
         gray = grab().astype(float).mean(2)
-        refined, used = refine_corners(gray, [list(p) for p in pts], self.s['grid_w'], self.s['grid_h'])
+        found = measure_grid_between(gray, [list(p) for p in pts])
+        if found:
+            gw, gh = found
+            self.log('Counted the grid: %d x %d tiles.' % (gw, gh))
+        else:
+            self.log('Using the %s grid size %d x %d (turn on the game\'s grid button to have it counted).' %
+                     (CARD_NAMES[kind], gw, gh))
+        refined, used = refine_corners(gray, [list(p) for p in pts], gw, gh)
         moved = max(rgb_dist(a, b) for a, b in zip(pts, refined))
         self.log('Fine-tuned the corners using %d tiles (moved up to %.1f px).' % (used, moved))
-        self.s['corners'] = refined
-        self.canvas = CanvasMap(refined, gw, gh)
+        self.set_canvas(refined, gw, gh)
 
     def stable_grab(self, region, tries=6):
         """Grab the palette once it has stopped moving (scrolling is animated)."""
@@ -1806,10 +2140,38 @@ def load_settings():
     pal = s.get('palette')
     if pal and (len(pal) < 12 or any('paint' not in e for e in pal)):
         s['palette'] = None      # saved by an older version or an incomplete scan: redo it
+    if s.get('card') not in CARD_GRIDS:
+        s['card'] = 'normal'
+    if not s.get('cards'):       # settings from 1.6 or older: that setup was a normal card
+        s['cards'] = {'normal': {k: s.get(k) for k in CARD_KEYS}}
     return s
 
 
+def stash_card(s):
+    """Remember the calibration of the card type in use."""
+    kind = s.get('card', 'normal')
+    s.setdefault('cards', {})[kind] = {k: s.get(k) for k in CARD_KEYS}
+
+
+def use_card(s, kind):
+    """Switch between Normal and Full-art cards, each with its own canvas setup."""
+    if kind not in CARD_GRIDS:
+        kind = 'normal'
+    if s.get('card', 'normal') != kind:
+        stash_card(s)
+    s['card'] = kind
+    saved = s.setdefault('cards', {}).get(kind) or {}
+    gw, gh = CARD_GRIDS[kind]
+    s['corners'] = saved.get('corners')
+    s['grid_w'] = saved.get('grid_w') or gw
+    s['grid_h'] = saved.get('grid_h') or gh
+    s['blank_rgb'] = saved.get('blank_rgb') or DEFAULT_BLANK
+    s['blank_grid'] = saved.get('blank_grid')
+    s['blocked'] = saved.get('blocked') or []
+
+
 def save_settings(s):
+    stash_card(s)
     try:
         with open(SETTINGS_PATH, 'w') as f:
             json.dump(s, f, indent=1)
@@ -1971,8 +2333,6 @@ def main():
                                 highlightthickness=0, cursor='hand2')
             self.pv.grid(row=0, column=0)
             self.pv.bind('<Button-1>', lambda _e: self.open_image())
-            self.pv.create_text(48 * PREVIEW_CELL, 32 * PREVIEW_CELL, fill=MUTED, font=('Segoe UI', 12),
-                                text='Click to open a picture')
             self.info = ttk.Label(left, text='', style='Muted.TLabel')
             self.info.grid(row=1, column=0, sticky='w', pady=(8, 0))
             self.strip = tk.Canvas(left, width=96 * PREVIEW_CELL, height=10, bg=CARD, highlightthickness=0)
@@ -2029,6 +2389,15 @@ def main():
 
             ttk.Label(right, text='SETUP  (once)', style='Head.TLabel').grid(row=r, column=0, columnspan=2,
                                                                          sticky='w', pady=(16, 0))
+            r += 1
+            self.card = tk.StringVar(value=self.s.get('card', 'normal'))
+            seg3 = ttk.Frame(right, style='Card.TFrame')
+            seg3.grid(row=r, column=0, columnspan=2, sticky='ew', pady=(6, 0))
+            for i, (val, txt) in enumerate((('normal', 'Normal card'), ('full', 'Full art'))):
+                seg3.columnconfigure(i, weight=1)
+                ttk.Radiobutton(seg3, text=txt, value=val, variable=self.card, style='Seg.TRadiobutton',
+                                command=self.switch_card).grid(row=0, column=i, sticky='ew',
+                                                               padx=(0 if i == 0 else 2, 0))
             r += 1
             self.btn_can = ttk.Button(right, text='Canvas', command=self.cal_canvas)
             self.btn_can.grid(row=r, column=0, sticky='ew', pady=(6, 0), padx=(0, 3))
@@ -2088,6 +2457,8 @@ def main():
             self.hud_lbl.pack()
             self.hud_win.withdraw()
 
+            use_card(self.s, self.s.get('card', 'normal'))
+            self.size_preview()
             self.refresh_state()
             self.draw_strip()
             if not IS_WIN:
@@ -2148,6 +2519,40 @@ def main():
             else:
                 self.restart_btn.pack_forget()
 
+        def preview_cell(self):
+            gh = self.s['grid_h']
+            return PREVIEW_CELL if gh * PREVIEW_CELL <= 340 else max(2, min(PREVIEW_CELL, 540 // gh))
+
+        def size_preview(self):
+            c = self.preview_cell()
+            w, h = self.s['grid_w'] * c, self.s['grid_h'] * c
+            self.pv.configure(width=w, height=h)
+            self.strip.configure(width=w)
+            self._pv_size = (self.s['grid_w'], self.s['grid_h'])
+            if self.src is None:
+                self.pv.delete('all')
+                self.pv.create_text(w // 2, h // 2, fill=MUTED, font=('Segoe UI', 12),
+                                    text='Click to open a picture')
+
+        def switch_card(self):
+            if self.busy:
+                self.card.set(self.s.get('card', 'normal'))
+                return
+            use_card(self.s, self.card.get())
+            save_settings(self.s)
+            self.log('%s card selected (%d x %d tiles)%s.' %
+                     (CARD_NAMES[self.s['card']], self.s['grid_w'], self.s['grid_h'],
+                      '' if self.s.get('corners') else ' - set up its Canvas'))
+            self.after_grid_change()
+
+        def after_grid_change(self):
+            self.card.set(self.s.get('card', 'normal'))
+            if getattr(self, '_pv_size', None) != (self.s['grid_w'], self.s['grid_h']):
+                self.size_preview()
+                self.draw_strip()
+                self.rebuild()
+            self.refresh_state()
+
         # kept for older callers
         def update_cal_label(self):
             self.refresh_state()
@@ -2155,7 +2560,7 @@ def main():
         def draw_strip(self):
             self.strip.delete('all')
             pal = self.palette_rgb()
-            wdt = 96 * PREVIEW_CELL / max(1, len(pal))
+            wdt = self.s['grid_w'] * self.preview_cell() / max(1, len(pal))
             for i, c in enumerate(pal):
                 self.strip.create_rectangle(i * wdt, 0, (i + 1) * wdt, 10, outline='',
                                             fill='#%02x%02x%02x' % tuple(int(v) for v in c))
@@ -2199,7 +2604,7 @@ def main():
                         self.draw_strip()
                         if self._built_with != tuple(map(tuple, self.palette_rgb())):
                             self.rebuild()
-                        self.refresh_state()
+                        self.after_grid_change()
             except queue.Empty:
                 pass
             self.root.after(60, self.poll)
@@ -2284,7 +2689,7 @@ def main():
             self.done_n = 0
             self.bar.configure(value=0)
             img = render_preview(self.design, self.palette_rgb(), gw, gh, m,
-                                 self.s.get('blank_rgb', DEFAULT_BLANK), cell=PREVIEW_CELL)
+                                 self.s.get('blank_rgb', DEFAULT_BLANK), cell=self.preview_cell())
             tkimg = ImageTk.PhotoImage(img)
             self._tk_imgs = [tkimg]
             self.pv.delete('all')

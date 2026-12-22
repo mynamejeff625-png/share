@@ -350,10 +350,7 @@ class PhonePainter(cp.Painter):
     def auto_calibrate(self):
         shot = cp.grab()
         self.io.size = shot.shape[1], shot.shape[0]
-        corners, used = cp.detect_canvas(shot, self.s['grid_w'], self.s['grid_h'])
-        self.s['corners'] = corners
-        self.canvas = cp.CanvasMap(corners, self.s['grid_w'], self.s['grid_h'])
-        self.log('Canvas found (%d tiles lined up).' % used)
+        self.canvas = cp.auto_find_canvas(shot, self.s, self.log)
         region, n = cp.auto_palette_region(shot, self.canvas)
         self.s['palette_region'] = region
         tiles = cp.find_swatches(cp.grab(region))
@@ -460,13 +457,18 @@ def main():
             painter.frame = cp.SPEED_PRESETS[painter.mode] if painter.mode != 'auto' else \
                 float(s.get('frame_auto', cp.SPEED_PRESETS['auto']))
 
+        cur = s.get('card', 'normal')
+        v = ask('Card type: Enter = %s, n = normal, f = full art: ' % cp.CARD_NAMES[cur], '').lower()
+        cp.use_card(s, {'n': 'normal', 'f': 'full'}.get(v[:1], cur))
+        painter.canvas = cp.CanvasMap(s['corners'], s['grid_w'], s['grid_h']) if s.get('corners') else None
         need_cal = not (s.get('corners') and s.get('palette'))
         if not need_cal:
             need_cal = ask('Use the saved calibration? Y/n: ', 'y').lower().startswith('n')
         if need_cal:
             say('''
-CALIBRATION (no taps on the canvas). In Roblox, have a BLANK card open,
-with the brush tool and the smallest brush size chosen.''')
+CALIBRATION (no taps on the canvas). In Roblox, have a BLANK card open
+(normal or full-art - it is detected by itself), with the brush tool and
+the smallest brush size chosen. Turning on the game's grid button helps.''')
             ask('Press Enter, then put the phone down and do not touch it ...')
             io.keep_screen_on(True)
             io.show_roblox()
